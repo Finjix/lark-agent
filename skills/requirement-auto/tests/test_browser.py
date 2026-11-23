@@ -339,9 +339,10 @@ class LoginTests(unittest.TestCase):
             self.assertEqual(result["state"], "consent_refused")
             self.assertRegex(result["reason"], "张三")
             self.assertEqual(state["decisions"], [])
+            self.assertFalse(os.path.exists(f"{directory}.lock"), "the next command can use the profile immediately")
             browser = attach_browser(directory)
-            if browser:
-                browser.close()
+            self.assertIsNotNone(browser, "the consent page is still open for the user")
+            browser.close()
         finally:
             site.close()
 

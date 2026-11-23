@@ -37,8 +37,9 @@ async function doctor(agent:AgentRunner){
   const shell=(()=>{try{return {ok:true,path:getShellConfig().shell};}catch(e){return {ok:false,error:safeError(e)};}})();
   await agent.probe();
   const skills=agent.loadSkills(),{jobs,invalid}=await declaredJobs(),prunes=await skillPrunes();
+  const [nodeMajor,nodeMinor]=process.versions.node.split('.').map(Number);
   const checks:any={
-    runtime:{ok:Number(process.versions.node.split('.')[0])>=24,version:process.version,executable:process.execPath},
+    runtime:{ok:nodeMajor>22||(nodeMajor===22&&nodeMinor>=19),version:process.version,executable:process.execPath},
     sqlite:{ok:true},configuration:{credentials:!!(config.FEISHU_APP_ID&&config.FEISHU_APP_SECRET),allowedUsers:config.users.length,administrators:config.admins.length,allowedTenants:config.tenants.length},
     agent:{ready:agent.ready,pi:agent.version,model:`${agent.provider}/${agent.modelId}`,thinking:agent.thinking,home:config.agentHome,...(agent.error?{error:agent.error}:{})},
     shell,python:await pythonStatus(),

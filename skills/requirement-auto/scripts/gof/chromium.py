@@ -182,6 +182,7 @@ class Cdp:
         self._handlers: dict[str, list[Handler]] = {}
         self._closers: list[Callable[[], None]] = []
         self._lock = threading.Lock()
+        self._finish_lock = threading.RLock()
         self.closed = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
@@ -222,19 +223,22 @@ class Cdp:
         self._finish()
 
     def _finish(self) -> None:
-        with self._lock:
-            if self.closed:
-                return
-            self.closed = True
-            pending = list(self._pending.values())
-            self._pending.clear()
-        for waiting in pending:
-            waiting.put((False, "DevTools connection closed"))
-        for closer in list(self._closers):
-            try:
-                closer()
-            except Exception:
-                pass
+        # If the reader notices the disconnect first, close() still waits for its callbacks to release the profile lock.
+        with self._finish_lock:
+            with self._lock:
+                if self.closed:
+                    return
+                self.closed = True
+                pending = list(self._pending.values())
+                self._pending.clear()
+                closers, self._closers = self._closers, []
+            for waiting in pending:
+                waiting.put((False, "DevTools connection closed"))
+            for closer in closers:
+                try:
+                    closer()
+                except Exception:
+                    pass
 
     def send(self, method: str, params: Optional[dict] = None, session_id: Optional[str] = None, timeout_ms: int = 30_000) -> dict:
         if self.closed:
@@ -276,10 +280,11 @@ class Cdp:
 
     def on_close(self, handler: Callable[[], None]) -> None:
         """Called once when the connection ends, whichever side ended it (it is called at once if it already has)."""
-        if self.closed:
-            handler()
-        else:
-            self._closers.append(handler)
+        with self._lock:
+            if not self.closed:
+                self._closers.append(handler)
+                return
+        handler()
 
     def close(self) -> None:
         self._ws.close()

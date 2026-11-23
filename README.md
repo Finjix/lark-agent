@@ -6,7 +6,7 @@ pi 的登录、对话等一切状态都放在项目自己的 `data/pi/` 里。�
 
 ## 运行
 
-需要 Node.js ≥ 24、Python ≥ 3.11（`python` 在 PATH 上，或用环境变量 `PYTHON` 指定）和 Git for Windows（pi 用其中的 Git Bash 执行命令）。pi 和飞书官方 SDK 由 `npm ci` 按 lockfile 装进项目；数据库用 Node 内置 `node:sqlite`；技能用的 Python 包直接装进这个系统 Python。
+需要 Node.js ≥ 22.19.0、Python ≥ 3.11（`python` 在 PATH 上，或用环境变量 `PYTHON` 指定）和 Git for Windows（pi 用其中的 Git Bash 执行命令）。pi 和飞书官方 SDK 由 `npm ci` 按 lockfile 装进项目；数据库用 Node 内置 `node:sqlite`；技能用的 Python 包直接装进这个系统 Python。
 
 1. 飞书后台配置应用，见 [docs/feishu.md](docs/feishu.md)。
 2. `.env.example` 复制为 `.env`，填凭证和访问范围；audit-auto 审片用的内部 AI 网关 key 填 `AUDIT_AUTO_GEMINI_KEY`。
