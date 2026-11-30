@@ -5,7 +5,8 @@ Source: 《无尽冬日 广告素材审核标准（2026-10 版）》 https://cen
 Written up 2026-11-02 and translated into English 2026-11-17: the content follows the original, only listed item by item; the original's
 Chinese terms, examples and wordings are kept verbatim (they are what the material is checked against), with English glosses where they
 help. The last item of section 6 (the review does not check how large a number is) was added when writing it up, so that the model does
-not report every older number as a problem. The original's example pictures are not included; the upload and submission process (NAS,
+not report every older number as a problem. On 2026-11-30 the review group's fixed rules on 不良导向, 歧视, 社会主义核心价值观,
+危害人身财产安全, 严重影响用户体验 and 低俗擦边 were added to section 1 (红线). The original's example pictures are not included; the upload and submission process (NAS,
 创量, 热云, CLS, the review drive) cannot be checked from the material and is left out.
 When a new edition of the standard comes out, update this file to it. Section titles keep their Chinese names (红线, 字幕和口播, …): the
 review prompt and the dynamic spec's categories refer to them.
@@ -45,11 +46,31 @@ A red-line breach means at best account throttling and the material taken down, 
 - No Japanese elements of any kind (star promotion recently stressed this).
 - No 64 or tanks, including 648, 64 元礼包, or a 64 within a combat-power number; always avoid them around sensitive dates, and avoid them as far as possible otherwise.
 
-### 低俗 (vulgarity)
-- No pornography, sexual innuendo, revealing clothes, men and women in bed, harmful messages.
+### 低俗擦边 (vulgarity and borderline content)
+- No pornography, sexual innuendo (性暗示), revealing or sexy outfits (性感穿搭), men and women in bed (床), harmful messages.
+- No 瑜伽互动 (yoga-pose interaction between people).
 - Do not objectify women, do not rank female players.
 - From 2026-07 on, no borderline (擦边) content at all.
 - Rejected before: a 3D character with 「卡通描边」 (cartoon outlines) was judged to be revealingly dressed.
+
+### 不良导向 (harmful messages)
+- No 充气娃娃 (sex dolls).
+- No 物化女性 (objectifying women), e.g. 宠物换女人 (trading a pet for a woman).
+
+### 歧视 (discrimination)
+- 歧视女性 (against women): no 美人鱼躺夹板 (a mermaid lying in a splint/clamp board), no 屈辱动作 (humiliating actions), no 言语歧视 (verbal discrimination), no 内衣/卫生巾非正常使用 (underwear or sanitary pads used for anything other than their purpose).
+- 歧视弱者 (against the weak): no 扇巴掌 (slapping), no 人格侮辱 (insulting someone's dignity), no 炫富 (flaunting wealth), no 欺负老人 (bullying the elderly), no 欺负弱势群体 (bullying vulnerable groups).
+
+### 有违社会主义核心价值观 (against core socialist values)
+- No 美女与丑男 (beautiful woman with ugly man) pairings, no 鲜肉男与贵妇 (young pretty man with rich older woman) pairings.
+
+### 危害人身财产安全 (endangering life and property)
+- No 跳悬崖 (jumping off a cliff), 跳岩浆 (jumping into lava), 跳楼 (jumping off a building), 跳海 (jumping into the sea), nor other 危险动作 (dangerous stunts).
+
+### 严重影响用户体验 (seriously unpleasant to watch)
+- 屎尿相关 (excrement and urine): no 身上倒屎尿 (pouring excrement or urine on someone), no 抱尿液 (holding urine), no 喝尿液 (drinking urine); write 海水过滤器 (seawater filter), not 尿液过滤器 (urine filter).
+- 脏污相关 (filth): no 身上倒泥垢 (pouring grime or mud on someone).
+- 恶心素材 (disgusting footage): no 近距离摘黑头 (close-up blackhead extraction), no 腋毛 (armpit hair).
 
 ### 烟酒赌 (tobacco, alcohol, gambling)
 - No tobacco, smoking or drinking, not even in the avatars of a comment section or a chat window.
@@ -149,6 +170,9 @@ Hero levels, hero quality, and heroes not yet released on the China server must 
 - 全球玩家 3 亿 (300 million players worldwide); do not say 1 亿.
 - ByteDance rejected several 「三亿人都在玩」 for lack of proof: the proof submitted only covers 100 million registrations.
 
+### 平台 (platforms)
+- 无尽冬日 is not on Steam: do not mention or hint at Steam in subtitles, voice-over, on-screen text or the picture (logos, store pages), not even in disguised spellings such as stam、seam.
+
 ### 玩法和世界观 (gameplay and world setting)
 - AI world-setting material shows no dungeons the game does not have, and the setting and levels match the game: e.g. 火晶 unlocks at level 30, so writing level 25 is wrong.
 - When the copy says 「广告里啥样，游戏就啥样」 (the game is just like the ad), the B part must be something the game really has or that makes sense: conveyor belts for efficiency are fine; oil, gold coins and the like, which have no counterpart in the game, are not.
@@ -234,8 +258,12 @@ Format: GOFCN编号_产出方_一级标签_迭代标签_自定义名 (GOFCN numb
 - Paying is described only as 「不用氪金」
 - Combat power, levels, rewards and heroes all match section 4; the player number given is 全球 3 亿
 - China-server footage, no 「寒霜启示录」, no other games
+- No Steam, nor look-alike spellings such as stam or seam
 - No company names, bosses or designers, real player nicknames or alliance names
 - No footage of stars or influencers, trending memes, trending BGM, or other brands
 - No blood, corpses, newly added guns or cannons; no Japanese elements and no 64
 - No borderline content, no vulgar actors used by competitors
+- No sex dolls or objectified women, no discrimination against women or the weak, no 美女与丑男 or 鲜肉男与贵妇 pairings
+- No jumping off cliffs, buildings or into the sea or lava, no dangerous stunts
+- Nothing with excrement, urine, filth, blackheads or armpit hair
 - Naming correct, landscape and portrait delivered together
