@@ -81,7 +81,6 @@ def as_int(value: Any) -> Any:
 
 # The whitespace String.prototype.trim and Number() strip.
 JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-WS = "[" + re.escape(JS_SPACE) + "]"
 
 
 def trim(text: str) -> str:
@@ -90,10 +89,6 @@ def trim(text: str) -> str:
 
 def trim_start(text: str) -> str:
     return text.lstrip(JS_SPACE)
-
-
-def trim_end(text: str) -> str:
-    return text.rstrip(JS_SPACE)
 
 
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)")
@@ -376,9 +371,3 @@ def encode_uri_component(text: str) -> str:
     from urllib.parse import quote
 
     return quote(text, safe="-_.!~*'()")
-
-
-def encode_uri(text: str) -> str:
-    from urllib.parse import quote
-
-    return quote(text, safe="-_.!~*'();/?:@&=+$,#")

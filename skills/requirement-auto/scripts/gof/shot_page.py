@@ -16,7 +16,8 @@ import time
 from typing import Any, Callable, Mapping, Optional, TypeVar
 from urllib.parse import urlsplit
 
-from .chromium import Cdp, CdpError, find_browser, open_browser
+from . import timing
+from .chromium import Cdp, find_browser, open_browser
 from .cls_session import NO_BROWSER
 from .util import Blocked, need
 
@@ -194,6 +195,7 @@ class ShotPage:
         return self.open_app()
 
 
+@timing.phase("browser:screenshot")
 def with_shot_page(profile_dir: str, origin: str, width: int, height: int, run: Callable[[ShotPage], T], exe: Optional[str] = None,
                    env: Optional[Mapping[str, str]] = None, wait_ms: Optional[int] = None) -> T:
     exe = exe or find_browser(env)
@@ -219,14 +221,3 @@ def with_shot_page(profile_dir: str, origin: str, width: int, height: int, run: 
             browser.close()
         except Exception:
             pass
-
-
-_with_shot_page_untimed = with_shot_page
-
-
-def with_shot_page(*args: Any, **kwargs: Any) -> Any:
-    """Timed as `browser:screenshot`, opening the browser included."""
-    from . import timing
-
-    with timing.phase("browser:screenshot"):
-        return _with_shot_page_untimed(*args, **kwargs)

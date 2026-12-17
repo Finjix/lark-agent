@@ -566,11 +566,6 @@ def _with_parents(entries: list[Entry], parents: dict[str, FeishuMessage], ctx: 
     return out
 
 
-def _not_this_chunk(error: BaseException) -> bool:
-    """A failure that is not this chunk's doing: the gateway, the network, or a bug."""
-    return not isinstance(error, Blocked) or isinstance(error, (GatewayDown, GatewayRefused))
-
-
 def _advance(group: Group, read: list[tuple[str, int]]) -> None:
     newest = max([group["cursor"], *(at for _, at in read)])
     if newest > group["cursor"]:
@@ -721,36 +716,28 @@ def sync_group(group: Group, ctx: RulesContext, persist: Callable[[], None]) -> 
             calls += 1
             if len(parts_all) > 1:
                 ctx.log(f"Building the {project.id} dynamic spec: part {k + 1}/{len(parts_all)} ({len(part)} messages)")
-            reply = None
-            try:
-                reply = ask(part, True)
-            except Exception as error:  # noqa: BLE001 - classified below
-                # A gateway that is down, busy or silent, or that refuses every request as it is set up (the key, the model), is tried
-                # again next time, as it is. Anything else may be this chunk itself: once more without its pictures, and a chunk that
-                # fails reading after reading is skipped, so that the group does not stop for good.
-                if _not_this_chunk(error):
+            # Retry a rejected chunk once without pictures. Gateway failures leave the cursor alone.
+            for pictures in ((True, False) if any(e["pictures"] for e in part) else (False,)):
+                try:
+                    reply = ask(part, pictures)
+                    break
+                except (GatewayDown, GatewayRefused):
                     raise
-                last: Blocked = error  # type: ignore[assignment]
-                if any(e["pictures"] for e in part):
-                    try:
-                        reply = ask(part, False)
-                    except Exception as again:  # noqa: BLE001
-                        if _not_this_chunk(again):
-                            raise
-                        last = again  # type: ignore[assignment]
-                if reply is None:
-                    stuck = group.get("stuck")
-                    tries = stuck["tries"] + 1 if stuck and stuck.get("cursor") == group["cursor"] else 1
-                    if tries < STUCK_TRIES:
-                        group["stuck"] = {"cursor": group["cursor"], "tries": tries, "reason": last.message}
-                        raise last from None
-                    fresh = [e for e in part if not e.get("earlier")]
-                    group["skipped"] = [*(group.get("skipped") or []),
-                                        {"from": stamp(fresh[0]["at"]), "to": stamp(fresh[-1]["at"]), "reason": last.message}][-20:]
-                    group.pop("stuck", None)
-                    ctx.log(f"A stretch of messages failed {STUCK_TRIES} readings in a row and is skipped: {last.message}")
-                    done(part)
-                    continue
+                except Blocked as error:
+                    last = error
+            else:
+                stuck = group.get("stuck")
+                tries = stuck["tries"] + 1 if stuck and stuck.get("cursor") == group["cursor"] else 1
+                if tries < STUCK_TRIES:
+                    group["stuck"] = {"cursor": group["cursor"], "tries": tries, "reason": last.message}
+                    raise last from None
+                fresh = [e for e in part if not e.get("earlier")]
+                group["skipped"] = [*(group.get("skipped") or []),
+                                    {"from": stamp(fresh[0]["at"]), "to": stamp(fresh[-1]["at"]), "reason": last.message}][-20:]
+                group.pop("stuck", None)
+                ctx.log(f"A stretch of messages failed {STUCK_TRIES} readings in a row and is skipped: {last.message}")
+                done(part)
+                continue
             group.pop("stuck", None)
             refs: dict[int, Source] = {}
             for i, e in enumerate(part):

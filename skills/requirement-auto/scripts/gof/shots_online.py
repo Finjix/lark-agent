@@ -25,7 +25,6 @@ def _with_profile(options: dict) -> dict:
 def sheet_picture(online: Any, batch: str, output: str, deps: Optional[dict] = None) -> dict:
     """The progress sheet after the append: the tab the rows were put into, opened on those rows. `deps` (tests): {"sheet": {...}}."""
     from .batch import report, sheet_url
-    from .cls_session import cls_profile_dir
     from .sheet_shot import sheet_screenshot
     from .shot_page import not_loaded
 
@@ -66,7 +65,6 @@ def draft_of(batch: str, group: Optional[str]) -> dict:
 
 def draft_picture(online: Any, batch: str, group: Optional[str], output: str, deps: Optional[dict] = None) -> dict:
     """A group's CLS draft, opened in the app as a person would and photographed. `deps` (tests): {"adapter": {...}, "draft": {...}}."""
-    from .cls_session import cls_profile_dir
     from .creative_adapter import CreativeAdapter
     from .draft_shot import draft_screenshot
     from .shot_page import not_loaded
@@ -92,7 +90,6 @@ def doc_picture(online: Any, url: str, focus: dict, output: str, deps: Optional[
     A requirement document after an edit (`gof feishu doc-screenshot`): a docx opened on the block the edit wrote (its `focus.block`), a sheet
     on its tab and the cells it filled (`focus.sheet_id`, `focus.range`). Only looks, as the user, in this user's hidden browser.
     """
-    from .cls_session import cls_profile_dir
     from .doc_shot import doc_screenshot
     from .sheet_shot import sheet_screenshot
     from .shot_page import not_loaded

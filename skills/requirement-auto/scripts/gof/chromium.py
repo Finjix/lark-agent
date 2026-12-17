@@ -12,7 +12,6 @@ in it, so those two must stay the same in both: change them together or not at a
 from __future__ import annotations
 
 import base64
-import functools
 import json
 import os
 import queue
@@ -28,6 +27,7 @@ import uuid
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlsplit
 
+from . import timing
 from .util import Blocked
 
 #: Environment variable that names the browser executable to use instead of searching for one, the Feishu module's too: both must
@@ -749,6 +749,7 @@ def _close_spare_blank_tabs(cdp: Cdp) -> None:
         pass  # the tabs are only tidied; the browser works either way
 
 
+@timing.phase("browser:open")
 def open_browser(exe: str, profile_dir: str, detach: bool = False, env: Optional[Mapping[str, str]] = None) -> BrowserHandle:
     """Joins the browser on this profile or starts one; another command using the profile is waited for."""
     release = lock_profile(profile_dir)
@@ -758,15 +759,3 @@ def open_browser(exe: str, profile_dir: str, detach: bool = False, env: Optional
     except BaseException:
         release()
         raise
-
-
-_open_browser_untimed = open_browser
-
-
-@functools.wraps(_open_browser_untimed)
-def open_browser(*args: Any, **kwargs: Any) -> BrowserHandle:
-    """Timed as `browser:open`, which includes waiting for another command on the same profile."""
-    from . import timing
-
-    with timing.phase("browser:open"):
-        return _open_browser_untimed(*args, **kwargs)

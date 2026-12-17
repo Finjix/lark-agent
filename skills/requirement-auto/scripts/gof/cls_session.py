@@ -18,9 +18,10 @@ import os
 import queue
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
+from . import timing
 from .chromium import BROWSER_ENV, BrowserHandle, Cdp, CdpError, find_browser, open_browser
 from .util import Blocked, parse_url
 from .web import FetchError, Fetcher, fetch as default_fetch
@@ -162,6 +163,7 @@ def _lower(headers: Any, name: str) -> Optional[str]:
     return None
 
 
+@timing.phase("cls:token_via_browser")
 def capture_authorization(profile_dir: str, wait_ms: int, origin: Optional[str] = None, exe: Optional[str] = None, env: Optional[Mapping[str, str]] = None,
                           consent: Optional[ConsentOptions] = None) -> dict:
     """
@@ -493,15 +495,3 @@ def open_session(profile_dir: Optional[str] = None, wait_ms: Optional[int] = Non
     if result["state"] != "ok":
         raise Blocked("CLS is not logged in or the login has expired: run gof cls login --qr <file.png> and give the QR image to the user to scan with the Feishu mobile app")
     return {"authorization": result["authorization"], "account": result["account"], "origin": origin}
-
-
-_capture_untimed = capture_authorization
-
-
-def capture_authorization(*args: Any, **kwargs: Any) -> dict:
-    """Timed as `cls:token_via_browser`: the browser opened, the page loaded and the token checked."""
-    from . import timing
-
-    with timing.phase("cls:token_via_browser"):
-        return _capture_untimed(*args, **kwargs)
-

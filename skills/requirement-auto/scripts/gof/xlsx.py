@@ -137,7 +137,7 @@ class _Styles:
             "border": to_data(js.index_of(self.borders, js.number(xf.attrs.get("borderId", 0)))),
             "alignment": to_data(child(xf, "alignment")),
             "protection": to_data(child(xf, "protection")),
-            "numFmt": self.formats[num_fmt_id] if num_fmt_id in self.formats else f"builtin:{num_fmt_id}",
+            "numFmt": self.formats.get(num_fmt_id, f"builtin:{num_fmt_id}"),
         })
 
     def signature(self, index: Any) -> Optional[str]:

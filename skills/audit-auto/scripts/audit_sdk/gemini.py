@@ -140,7 +140,8 @@ class GatewayModel:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 text = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as error:
-            text = error.read().decode("utf-8", errors="replace") if error.fp else ""
+            with error:
+                text = error.read().decode("utf-8", errors="replace") if error.fp else ""
             message = text
             try:
                 parsed = json.loads(text)

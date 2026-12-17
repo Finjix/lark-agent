@@ -215,7 +215,3 @@ class CreativeAdapter:
 
     def calls(self) -> list[dict]:
         return list(self._calls)
-
-
-def create_creative_adapter(origin: str, authorization: str, **options: Any) -> CreativeAdapter:
-    return CreativeAdapter(origin, authorization, **options)

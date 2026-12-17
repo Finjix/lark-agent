@@ -7,13 +7,12 @@ one request the client means, to the host it names.
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
 import secrets
-import socket
 import urllib.error
-import functools
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Union
@@ -58,6 +57,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401 - urllib's hook
         if self.mode == "manual":
             return None  # the 3xx comes back as the answer
+        fp.close()
         raise FetchError("redirect refused")
 
 
@@ -125,30 +125,16 @@ def fetch(url: str, method: str = "GET", headers: Optional[dict[str, str]] = Non
     handlers.append(urllib.request.ProxyHandler() if _use_env_proxy() else urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with opener.open(request, timeout=timeout) as answer:
-            return Response(answer.status, dict(answer.headers.items()), answer.read())
-    except urllib.error.HTTPError as error:
-        try:
-            content = error.read()
-        except Exception:
-            content = b""
-        return Response(error.code, dict(error.headers.items()) if error.headers else {}, content)
-    except FetchError:
-        raise
-    except (socket.timeout, TimeoutError) as error:
-        raise FetchError(str(error) or "timeout", timeout=True) from None
-    except urllib.error.URLError as error:
-        reason = error.reason
-        raise FetchError(str(reason), timeout=isinstance(reason, (socket.timeout, TimeoutError))) from None
-    except (OSError, ValueError) as error:
-        raise FetchError(str(error)) from None
-
-
-_fetch_untimed = fetch
-
-
-@functools.wraps(_fetch_untimed)
-def fetch(url: str, method: str = "GET", *args: Any, **kwargs: Any) -> Response:
     with timing.phase(timing.http_name(method, url)):
-        return _fetch_untimed(url, method, *args, **kwargs)
+        try:
+            try:
+                answer = opener.open(request, timeout=timeout)
+            except urllib.error.HTTPError as error:
+                # urllib also returns a readable response for a non-2xx status.
+                answer = error
+            with answer:
+                return Response(answer.code, dict(answer.headers.items()), answer.read())
+        except urllib.error.URLError as error:
+            raise FetchError(str(error.reason), timeout=isinstance(error.reason, TimeoutError)) from None
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise FetchError(str(error), timeout=isinstance(error, TimeoutError)) from None

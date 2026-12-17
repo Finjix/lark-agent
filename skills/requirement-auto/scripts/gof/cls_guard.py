@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from datetime import datetime
+from typing import Callable, Optional
 
 from . import js
 from .util import Blocked

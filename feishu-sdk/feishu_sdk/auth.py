@@ -134,15 +134,6 @@ class FeishuAuth:
         remove_file(self.paths.auth)
         remove_file(self.paths.login)
 
-    def require_scopes(self, required: Iterable[str]) -> None:
-        token = self._read_token()
-        if not token:
-            raise BridgeError("auth_required", "Not logged in to Feishu")
-        granted = scope_list(token.get("scope") if isinstance(token.get("scope"), str) else None)
-        missing = [item for item in required if item not in granted]
-        if missing:
-            raise BridgeError("scope_missing", f"The Feishu login lacks permissions: {', '.join(missing)}; enable them in the Feishu app, then log in again")
-
     # ---- device flow ----------------------------------------------------------------------------------------------------
 
     def _post_form(self, url: str, form: dict[str, str], headers: dict[str, str] | None = None) -> tuple[int, Any]:

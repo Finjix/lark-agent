@@ -114,7 +114,8 @@ def _send(url: str, data: bytes | None = None, headers: dict[str, str] | None = 
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return _Reply(response.status, response.headers.get("content-type") or "", response.read())
     except urllib.error.HTTPError as error:
-        body = error.read() if error.fp else b""
+        with error:
+            body = error.read() if error.fp else b""
         return _Reply(error.code, (error.headers.get("content-type") if error.headers else "") or "", body)
 
 
@@ -220,4 +221,3 @@ class BotLark:
             return ((data.get("user") or {}).get("name")) or None
         except Exception:  # noqa: BLE001 - a name that cannot be looked up is just not known
             return None
-

@@ -9,10 +9,8 @@ from __future__ import annotations
 
 import http.client
 import json
-import socket
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
 from typing import Any, Mapping
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -58,12 +56,6 @@ def _parse(raw: bytes) -> Any:
         return text
 
 
-@dataclass
-class Response:
-    status: int
-    body: Any
-
-
 def request(method: str, url: str, *, params: Mapping[str, Any] | None = None, json_body: Any = None, form: Mapping[str, str] | None = None,
             headers: Mapping[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT_S, stream: bool = False) -> Any:
     """One request. A 2xx answer returns its parsed body (or, with `stream`, the open response to read and close);
@@ -89,7 +81,7 @@ def request(method: str, url: str, *, params: Mapping[str, Any] | None = None, j
         finally:
             error.close()
         raise HttpError(error.code, {} if stream else _parse(raw)) from None
-    except (urllib.error.URLError, OSError, http.client.HTTPException, socket.timeout, ValueError) as error:
+    except (OSError, http.client.HTTPException, ValueError) as error:
         raise NoResponse(str(error)) from None
     if stream:
         return response

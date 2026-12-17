@@ -307,7 +307,3 @@ class ClsAdapter:
         except Exception as error:
             self._after_write(error, op["draft_id"], op)
             raise
-
-
-def create_cls_adapter(origin: str, authorization: str, **options: Any) -> ClsAdapter:
-    return ClsAdapter(origin, authorization, **options)

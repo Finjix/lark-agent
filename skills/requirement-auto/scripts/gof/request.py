@@ -29,24 +29,11 @@ PENDING_NUMBER = re.compile("^GOFCN(?:[0-9]+|[xX×*＊?？#]*)_")
 _MISSING = object()
 
 
-def _pick(obj: dict, key: str, fallback: Any) -> Any:
-    return obj[key] if key in obj else fallback
-
-
-def _subset(keys: list[str], allowed: list[str]) -> bool:
-    allowed_set = set(allowed)
-    return all(k in allowed_set for k in keys)
-
-
 def items_of(group: dict) -> list[dict]:
     """The rows of a group in order: its items, or the group itself when all its rows are alike."""
     if isinstance(group.get("items"), list):
         return group["items"]
-    item = {"quantity": group.get("quantity", js.UNDEFINED), "material_name": group.get("material_name", js.UNDEFINED),
-            "topic": group.get("topic", js.UNDEFINED), "primary_tag": group.get("primary_tag", js.UNDEFINED),
-            "secondary_tag": group.get("secondary_tag", js.UNDEFINED), "creative_form": group.get("creative_form", js.UNDEFINED),
-            "keyword": group.get("keyword", js.UNDEFINED)}
-    return [item]
+    return [{key: group.get(key, js.UNDEFINED) for key in ITEM_KEYS}]
 
 
 def field_values(groups: list[dict], field: str) -> list[str]:
@@ -76,7 +63,7 @@ def _item(raw: dict, inherited: dict, where: str, adopted: bool) -> dict:
     q = js.as_int(q)
 
     def value(key: str, fallback: Any) -> Any:
-        return _pick(raw, key, _pick(inherited, key, fallback))
+        return raw.get(key, inherited.get(key, fallback))
 
     # 创意形式 is filled only when the request states it; an empty one stays empty and drops out of the name.
     form = js.trim(cell_text(value("creative_form", ""), "creative_form"))
@@ -100,7 +87,7 @@ def _item(raw: dict, inherited: dict, where: str, adopted: bool) -> dict:
         name = result["material_name"]
         need(name.endswith(suffix), "material_name does not agree with creative_form / keyword: settle it")
         topic = name[:len(name) - len(suffix)]
-        result["topic"] = cell_text(_pick(raw, "topic", topic), "topic")
+        result["topic"] = cell_text(raw.get("topic", topic), "topic")
         need(result["topic"] == topic, "topic does not agree with material_name")
         cut = topic.find("_")
         inferred = [topic] if cut < 0 else [topic[:cut], topic[cut + 1:]]
@@ -123,14 +110,14 @@ def _item(raw: dict, inherited: dict, where: str, adopted: bool) -> dict:
 
 def normalize_request(request: Any, adopted: bool = False) -> dict:
     """`adopted`: rows taken over as the sheet has them (`gof batch adopt`): named already, they need not meet the rules for a new name."""
-    need(is_object(request) and _subset(list(request.keys()), ["worksheet", "groups"]), "the request has unknown fields or overrides the target")
+    need(is_object(request) and request.keys() <= {"worksheet", "groups"}, "the request has unknown fields or overrides the target")
     groups = request.get("groups")
     need(isinstance(groups, list) and len(groups) > 0, "at least one group is needed")
-    allowed = [*REQUIRED_TEXT, *OPTIONAL_FIELDS, "quantity", "topic", "primary_tag", "secondary_tag", "creator", "client", "brief", "cls", "items", "label"]
+    allowed = {*REQUIRED_TEXT, *OPTIONAL_FIELDS, "quantity", "topic", "primary_tag", "secondary_tag", "creator", "client", "brief", "cls", "items", "label"}
     normalized: list[dict] = []
     for offset, raw in enumerate(groups):
         index = offset + 1
-        need(is_object(raw) and _subset(list(raw.keys()), allowed), f"group {index} has unknown fields")
+        need(is_object(raw) and raw.keys() <= allowed, f"group {index} has unknown fields")
         g: dict[str, Any] = {}
         if "items" in raw:
             entries = raw["items"]
@@ -138,7 +125,7 @@ def normalize_request(request: Any, adopted: bool = False) -> dict:
             need(not any(k in raw for k in ("material_name", "topic")), f"group {index} has items: give material_name in the items")
             items = []
             for i, entry in enumerate(entries):
-                need(is_object(entry) and _subset(list(entry.keys()), ITEM_KEYS), f"group {index} item {i + 1} has unknown fields")
+                need(is_object(entry) and entry.keys() <= set(ITEM_KEYS), f"group {index} item {i + 1} has unknown fields")
                 items.append(_item(entry, raw, f"group {index} item {i + 1}", adopted))
             total = sum(it["quantity"] for it in items)
             # A normalized request is normalized again when a batch is prepared: its total is the items' sum.
@@ -157,7 +144,7 @@ def normalize_request(request: Any, adopted: bool = False) -> dict:
         need(len(missing) == 0, f"group {index} lacks {', '.join(missing)}")
         need(isinstance(raw.get("reviewer"), str) and js.trim(raw["reviewer"]) != "", "reviewer is missing")
         g["reviewer"] = cell_text(raw["reviewer"], "reviewer")
-        link = _pick(raw, "script_url", "")
+        link = raw.get("script_url", "")
         need(isinstance(link, str) and (js.trim(link) != "" or not ticket), "script_url is missing")
         g["script_url"] = NO_SCRIPT if js.trim(link) == NO_SCRIPT else cell_text(link, "script_url")
         # Finished materials named with their number (GOFCN67680_…) have most likely been registered already: their rows are verified
@@ -169,25 +156,25 @@ def normalize_request(request: Any, adopted: bool = False) -> dict:
             need(len(numbered) == 0, f"group {index}: material_name carries a number ({', '.join(numbered)}): a numbered material is most likely registered already, so check it with gof creative files --check and only upload what is registered; for a new material write material_name as GOFCNxxxxx_…")
         # 设计师供应商 may be left open only for a requirement whose supplier is not decided yet: the sheet's cell stays empty and CLS takes
         # its 待定供应商 (cls.py). Finished materials (no script link) were made by someone, who is also their 制作人.
-        g["supplier"] = js.trim(cell_text(_pick(raw, "supplier", ""), "supplier"))
+        g["supplier"] = js.trim(cell_text(raw.get("supplier", ""), "supplier"))
         need(g["supplier"] != "" or g["script_url"] != "", f"group {index} lacks a supplier: finished materials need who made them (also the uploads' 制作人)")
         g["creator"] = g["reviewer"]  # Same person for progress reviewer, CLS creator and message.
-        need(_pick(raw, "creator", g["reviewer"]) == g["reviewer"], "creator must be the reviewer")
+        need(raw.get("creator", g["reviewer"]) == g["reviewer"], "creator must be the reviewer")
         for key in ["client", *OPTIONAL_FIELDS]:
-            need(_pick(raw, key, "") == "", f"{key} must stay empty")
+            need(raw.get(key, "") == "", f"{key} must stay empty")
             g[key] = ""
         if "label" in raw:
             # Only in the group message, where it stands in front of "*数量" inside brackets: no brackets, stars or line breaks of its own.
             label = js.trim(cell_text(raw["label"], "label"))
             need(label != "" and js.u16len(label) <= 20 and not re.search("[()（）*＊]", label), f"group {index}: label must be 1-20 characters without brackets or stars")
             g["label"] = label
-        g["brief"] = _pick(raw, "brief", "")  # Only still accepted so older requests load; it is not used anywhere.
+        g["brief"] = raw.get("brief", "")  # Only still accepted so older requests load; it is not used anywhere.
         need(isinstance(g["brief"], str), "brief must be text")
         need(g["script_url"] == "" or g["script_url"] == NO_SCRIPT or feishu_doc_path(g["script_url"], "wiki|docx|sheets", True) is not None,
              f"script_url must be a company Feishu document link, or \"{NO_SCRIPT}\" when there is none")
-        cls = _pick(raw, "cls", {})
+        cls = raw.get("cls", {})
         need(not (is_object(cls) and "requirement_name" in cls), "cls.requirement_name is not accepted: it is made from the group's numbers (GOFCN<first>-GOFCN<last>)")
-        need(is_object(cls) and _subset(list(cls.keys()), [*CLS_REQUIRED, *CLS_OPTIONAL]), "unknown CLS field")
+        need(is_object(cls) and cls.keys() <= {*CLS_REQUIRED, *CLS_OPTIONAL}, "unknown CLS field")
         if len(cls) > 0:
             for key in CLS_REQUIRED:
                 need(isinstance(cls.get(key), str) and js.trim(cls[key]) != "", f"cls.{key} is missing")

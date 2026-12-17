@@ -7,7 +7,7 @@ import random
 import re
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
@@ -65,7 +65,6 @@ class Call:
     stream: bool = False
     #: A write is never retried and a failure without an answer is reported as an unknown result.
     write: bool = False
-    has_data: bool = field(default=False)
 
 
 class FeishuApi:
