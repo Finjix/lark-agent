@@ -1,45 +1,29 @@
-import {spawn} from 'node:child_process';
+import {runCommand,lastJson} from '../service/command.js';
 import path from 'node:path';
 import {Type,type Static,type TSchema} from 'typebox';
 import type {ToolDefinition} from '@earendil-works/pi-coding-agent';
 import {config} from '../config.js';
 import {log} from '../log.js';
-import {skillEnv,systemPython,type SkillUser} from './environment.js';
+import {systemPython,type SkillUser} from './environment.js';
 
-/**
- * Feishu as the user, built into the agent: the user's own Feishu login (a device authorization the user confirms by scanning a QR code that
- * this user's hidden browser shows) and reading a Feishu doc, wiki node or sheet into Markdown. The work is done by the Feishu module in
- * <project>/feishu-sdk (Python, `feishu.py`: `login qr` and `login finish` chain the login's steps), run with the machine's Python and the
- * user's environment, so the login is the one in user/<name>/feishu/ that the skills reach through the same module's bridge (FEISHU_CLI,
- * see skillEnv). It is groundwork for the skills, not a capability offered to the user (see instructions.ts).
- */
+/** Tools share the user's Feishu login with skills through feishu-sdk/feishu.py. */
 export const FEISHU_TOOLS=['feishu_login_check','feishu_login','feishu_login_finish','feishu_logout','feishu_read_doc'] as const;
 
 type Result=Record<string,unknown>&{status?:string;reason?:string;message?:string};
 export interface FeishuContext {cwd:string;user?:SkillUser;entry?:string}
 
-/** Whatever feishu.py takes long enough for (a browser drive, a poll of up to 50 s) and no longer. */
 const TIMEOUT_MS=5*60_000;
 
 /** One feishu.py command: its line of JSON. Whatever goes wrong comes back as a refusal, so the model always has something to read. */
-export function runFeishu(args:string[],context:FeishuContext,signal?:AbortSignal):Promise<Result>{
-  const entry=context.entry??config.feishu;
-  return new Promise(resolve=>{
-    if(signal?.aborted)return resolve({status:'blocked',reason:'已中断'});
-    const child=spawn(systemPython(),[entry,...args],{cwd:context.cwd,env:skillEnv(context.user),windowsHide:true,stdio:['ignore','pipe','pipe']});
-    const out:Buffer[]=[],err:Buffer[]=[];
-    child.stdout.on('data',chunk=>out.push(chunk));child.stderr.on('data',chunk=>err.push(chunk));
-    const stop=()=>child.kill();
-    const timer=setTimeout(stop,TIMEOUT_MS);signal?.addEventListener('abort',stop,{once:true});
-    const finish=(result:Result)=>{clearTimeout(timer);signal?.removeEventListener('abort',stop);resolve(result);};
-    child.on('error',e=>finish({status:'blocked',reason:`飞书模块没有运行起来（${e.message}）`}));
-    child.on('close',code=>{
-      const line=Buffer.concat(out).toString('utf8').trim().split(/\r?\n/).at(-1)??'';
-      try{const parsed=JSON.parse(line);if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))return finish(parsed);}catch{}
-      log.warn({args:args.slice(0,2),code,stderr:Buffer.concat(err).toString('utf8').slice(-2000)},'飞书模块没有给出结果');
-      finish({status:'blocked',reason:signal?.aborted?'已中断':'飞书模块没有给出结果'});
-    });
-  });
+export async function runFeishu(args:string[],context:FeishuContext,signal?:AbortSignal):Promise<Result>{
+  const {stdout,stderr,exit,error}=await runCommand({command:systemPython(),args:[context.entry??config.feishu,...args],
+    cwd:context.cwd,user:context.user,signal,timeoutMs:TIMEOUT_MS,stdoutLimit:Infinity});
+  if(signal?.aborted)return {status:'blocked',reason:'已中断'};
+  // The module also returns structured guidance on a nonzero exit (login required, for example).
+  const result=lastJson(stdout);
+  if(result)return result;
+  log.warn({args:args.slice(0,2),exit,error,stderr},'飞书模块没有给出结果');
+  return {status:'blocked',reason:exit===null&&error?error:'飞书模块没有给出结果'};
 }
 
 /** A new name for the QR picture in the working directory (it goes to the user with the reply). */

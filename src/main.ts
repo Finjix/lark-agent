@@ -50,7 +50,7 @@ async function doctor(agent:AgentRunner){
   };
   if(checks.configuration.credentials){try{const info=await new FeishuClient().raw('GET','/open-apis/bot/v3/info');checks.feishu={ok:true,botName:info.bot?.app_name??info.bot?.name};}catch(e){checks.feishu={ok:false,error:safeError(e)};}}
   store.close();console.log(JSON.stringify(checks,null,2));
-  if(!checks.runtime.ok||!agent.ready||!shell.ok||!checks.feishuModule.ok||!checks.python.ok||!checks.python.installed||!checks.configuration.credentials||!accessConfigured()||invalid.length)process.exitCode=1;
+  if(!checks.runtime.ok||!agent.ready||!shell.ok||!checks.feishuModule.ok||!checks.python.ok||!checks.python.installed||!checks.feishu?.ok||!accessConfigured()||invalid.length)process.exitCode=1;
 }
 
 async function main(){
@@ -64,9 +64,9 @@ async function main(){
   if(action==='setup'){await ensurePython();console.log(`技能的 Python 依赖已就绪：${config.python}`);return;}
   if(action==='start')await ensurePython();
   const agent=new AgentRunner();
-  if(action==='login'){await login(agent,process.argv[3]==='device'?'device':'browser');agent.close();return;}
-  if(action==='logout'){await logout(agent);agent.close();return;}
-  if(action==='doctor'){await doctor(agent);agent.close();return;}
+  if(action==='login'){await login(agent,process.argv[3]==='device'?'device':'browser');await agent.close();return;}
+  if(action==='logout'){await logout(agent);await agent.close();return;}
+  if(action==='doctor'){await doctor(agent);await agent.close();return;}
   const store=new Store(config.database);
   if(action==='retry-delivery'){
     const id=process.argv[3];if(!id)throw Error('请指定任务 ID 或明确传入 all');
@@ -85,7 +85,7 @@ async function main(){
   // Housekeeping is told to stop and awaited on shutdown, so it never meets a closed database.
   const halt=new AbortController();let sweeping:Promise<void>=Promise.resolve();
   const housekeep=()=>{sweeping=housekeeping(store,halt.signal);};
-  let feishuStarted=false,lastAgentError='';
+  let lastAgentError='';
   // For /health: when the last round of checks finished. A round that never finishes means something in it hangs.
   let lastPoll=0,feishuState='idle',feishuDownSince=0,started=false;
   // Until the service has started, what it waits for is shown on the console (each reason once), so a quiet window is not taken for a started one.
@@ -101,20 +101,25 @@ async function main(){
       response.end('{"stopping":true}');void stop();return;
     }
     if(request.method!=='GET'||!['/health','/ready'].includes(request.url??'')){response.writeHead(404).end('{}');return;}
-    const ready=agent.ready&&feishu.connected&&accessConfigured();
+    const ready=!stopping&&agent.ready&&feishu.connected&&accessConfigured();
     response.writeHead(request.url==='/ready'&&!ready?503:200).end(JSON.stringify({ready,access:{mode:config.tenants.length?'tenant':'users',tenantCount:config.tenants.length},
       uptimeMs:Math.round(process.uptime()*1000),pollAgeMs:lastPoll?Date.now()-lastPoll:null,
       agent:{ready:agent.ready,pi:agent.version,model:`${agent.provider}/${agent.modelId}`,error:agent.error},skills:agent.skills.map(s=>s.name),jobs:jobs.status(),
       feishu:{connected:feishu.connected,state:feishu.state,reconnectAttempts:feishu.reconnectAttempts,error:feishu.lastError},...store.stats()}));
   });
   const stop=async()=>{
-    if(stopping)return;stopping=true;clearInterval(poll);clearInterval(agentRetry);clearTimeout(feishuRetry);clearInterval(maintain);halt.abort();server.close();
+    if(stopping)return;stopping=true;clearInterval(poll);clearInterval(agentRetry);clearTimeout(feishuRetry);clearInterval(maintain);halt.abort();
     const forced=setTimeout(()=>process.exit(0),15000);forced.unref();
     // The agent runs in this service and ends with it: the tasks are finished as failed, and one last delivery pass finishes their cards.
     // Nothing new starts once stopping: the scheduler first, then what runs is stopped.
-    await scheduler.stop();service.stop();await jobs.stop();await delivery.flush().catch(()=>{});await delivery.stop();await sweeping;
-    feishu.close();agent.close();store.close();
-    await fs.rm(path.join(config.data,'control.token'),{force:true});log.info('服务已安全停止');clearTimeout(forced);
+    await Promise.all([scheduler.stop(),jobs.stop(),sweeping]);
+    await delivery.stop();
+    feishu.close();
+    await agent.close();
+    // Hold the port until this instance has removed its own token.
+    await fs.rm(control,{force:true});
+    server.close();store.close();
+    log.info('服务已安全停止');clearTimeout(forced);
     // The last lines still go to the console; one that has stalled must not keep the process from ending.
     setTimeout(()=>process.exit(),5000).unref();
   };
@@ -124,13 +129,17 @@ async function main(){
     if((e as NodeJS.ErrnoException).code==='EADDRINUSE')throw Error(`端口 ${config.HEALTH_PORT} 已被占用，可能已有一份服务在运行`);
     throw e;
   }
-  await fs.writeFile(path.join(config.data,'control.token'),token,{mode:0o600});
-  restrictSecret(path.join(config.data,'control.token'));
+  const control=path.join(config.data,'control.token');
+  try{
+    await fs.writeFile(control,token,{mode:0o600});
+    restrictSecret(control);
+  }catch(e){server.close();store.close();throw e;}
   process.once('SIGINT',()=>{void stop();});process.once('SIGTERM',()=>{void stop();});
   // Before anything can run or send: what the previous run left unfinished is over and must not reach users now.
   const leftovers=store.discardLeftovers();if(leftovers.cancelled||leftovers.dropped||leftovers.interrupted)log.info(leftovers,'已作废上次运行遗留的任务和未送达消息');
   // The first round runs before anything can start: no task is running yet, so nothing is skipped.
   housekeep();await sweeping;
+  if(stopping)return;
   const skills=agent.loadSkills();log.info({skills:skills.map(s=>s.name)},skills.length?'技能已就绪':'skills/ 里没有技能');
   // Skills write their jobs while they are used (data/shared/<skill>/jobs.json), so the files are read again at every routine check.
   let invalidJobs='';
@@ -139,10 +148,9 @@ async function main(){
     const reasons=declared.invalid.join('\n');if(reasons!==invalidJobs){invalidJobs=reasons;for(const reason of declared.invalid)log.warn({reason},'定时任务无效，已跳过');}
     jobs.update(declared.jobs);
   };
-  await readJobs();
   scheduler.start();delivery.start();
   const announceStarted=()=>{
-    if(started||!agent.ready||!feishu.connected)return;
+    if(started||stopping||!agent.ready||!feishu.connected)return;
     started=true;const names=agent.skills.map(s=>s.name);
     log.console(`启动成功，技能：${names.length?names.join('、'):'无'}${accessConfigured()?'':'（未配置开放的企业或用户，任务不会执行）'}`);
   };
@@ -158,13 +166,18 @@ async function main(){
   const routine=async()=>{
     if(checking||stopping)return;checking=true;
     try{
-      // The agent first: messages the connection brings in are refused while it is not ready.
-      await checkAgent();
-      await connection().catch(e=>log.error({error:safeError(e)},'飞书长连接检查失败'));
-      await readJobs().catch(e=>log.warn({error:safeError(e)},'读取定时任务失败'));
-      void clockOffset().then(offset=>{service.clockOffsetMs=offset;if(Math.abs(offset)>5000)log.warn({offsetMs:Math.round(offset)},'本机时钟与飞书相差较大，已按飞书时间判断消息是否过期，请校准系统时间');}).catch(e=>log.debug({error:safeError(e)},'读取飞书时间失败'));
+      // Judge the first messages on Feishu's clock too. A failed sample leaves the previous offset intact.
+      await Promise.all([
+        checkAgent(),
+        readJobs().catch(e=>log.warn({error:safeError(e)},'读取定时任务失败')),
+        clockOffset().then(offset=>{
+          service.clockOffsetMs=offset;
+          if(Math.abs(offset)>5000)log.warn({offsetMs:Math.round(offset)},'本机时钟与飞书相差较大，已按飞书时间判断消息是否过期，请校准系统时间');
+        }).catch(e=>log.debug({error:safeError(e)},'读取飞书时间失败')),
+      ]);
+      if(stopping)return;
+      await connection();
       log.info({feishu:feishu.state,agent:agent.ready,running:service.running,rssMB:Math.round(process.memoryUsage().rss/1048576)},'服务运行中');
-      announceStarted();
     }finally{checking=false;lastPoll=Date.now();}
   };
   /**
@@ -176,23 +189,28 @@ async function main(){
   const connection=async()=>{
     if(connecting||stopping)return;connecting=true;
     try{
-      const state=feishuStarted?feishu.state:'idle';
-      if(feishuStarted&&state!==feishuState){
+      const state=feishu.state;
+      if(feishu.started&&state!==feishuState){
         if(state==='connected')log.info({downMs:feishuDownSince?Date.now()-feishuDownSince:undefined},'飞书长连接已连通');
         else log.warn({state,reconnectAttempts:feishu.reconnectAttempts,error:feishu.lastError||undefined},'飞书长连接已断开');
       }
       feishuState=state;
       if(state==='connected'){feishuDownSince=0;feishuFailures=0;}
-      else if(feishuStarted){
+      else if(feishu.started){
         if(!feishuDownSince)feishuDownSince=Date.now();
         feishuFailures++;
         if(state==='failed'||feishuFailures>=FEISHU_FAILURES){
           log.warn({state,failures:feishuFailures,downMs:Date.now()-feishuDownSince,error:feishu.lastError},'飞书长连接已失效，正在重建');
-          feishu.close();feishuStarted=false;feishuState='idle';feishuFailures=0;
+          feishu.close();feishuState='idle';feishuFailures=0;
         }
       }
-      if(!feishuStarted){
-        try{await feishu.start(message=>service.receive(message));feishuStarted=true;feishuDownSince=feishu.connected?0:Date.now();log.info('飞书长连接已启动');}
+      if(!feishu.started){
+        try{
+          await feishu.start(message=>service.receive(message));
+          if(stopping){feishu.close();return;}
+          feishuDownSince=feishu.connected?0:Date.now();
+          log.info('飞书长连接已启动');
+        }
         catch(e){feishu.close();feishu.lastError=safeError(e);log.warn({error:feishu.lastError},'等待飞书配置或连接');waiting(`飞书长连接：${feishu.lastError}`);}
       }
       announceStarted();

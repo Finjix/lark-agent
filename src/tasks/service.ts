@@ -26,39 +26,34 @@ export class TaskService {
   /** Per unfinished task that messages sent meanwhile are handed to (see join): how they reach its turn. */
   private steering=new Map<string,Steering>();
   private steeringFor(taskId:string){let steering=this.steering.get(taskId);if(!steering)this.steering.set(taskId,steering=new Steering());return steering;}
-  /** Users ("tenant:user") whose /new is under way, with how many. */
-  private resetting=new Map<string,number>();
+  /** In-flight /new messages by user. Redeliveries must not interrupt the next conversation. */
+  private resetting=new Map<string,Set<string>>();
   /** Whether each chat is private or a group, from its messages (the task does not keep it): what skills are told with the chat. */
   private chatTypes=new Map<string,string>();
   private stopping=false;
   /** How long /new waits for a stopped turn to be over before it ends the task regardless. */
   stopWaitMs=5000;
-  /**
-   * How long a turn may take to wind down after it reported its result, or after the task was stopped: a command of the turn can leave
-   * something running (a browser waiting for a QR scan, say). After this the task ends without waiting for it.
-   */
+  /** Limit the wait for pi to release a turn after its result or cancellation. */
   exitWaitMs=3000;
   /** How long a turn given up on may still take to end (its session let go of) before it no longer holds its user and resources. */
   lingerMaxMs=60000;
-  /**
-   * Tasks that are over while their turn is not yet: given up on (see exitWaitMs), the pi session may still be ending. Until it has, the
-   * scheduler counts them as running, so the user's next task (same workspace, same chat file) and one wanting their resources wait.
-   */
+  /** Retain the user and resource locks until an abandoned turn releases its session. */
   private lingering=new Map<string,Task>();
   held():Task[]{return [...this.lingering.values()];}
   private hold(task:Task,ended:Promise<unknown>){
-    let over=false;
     this.lingering.set(task.id,task);
-    const limit=new Promise(resolve=>setTimeout(resolve,this.lingerMaxMs).unref());
-    void ended.then(()=>{over=true;},()=>{over=true;});
-    void Promise.race([ended.catch(()=>{}),limit]).then(()=>{
-      if(!over)log.error({taskId:task.id},'放弃的一轮迟迟没有结束，不再为它占着用户和资源');
+    const timer=setTimeout(()=>{
       this.lingering.delete(task.id);
-    });
+      log.error({taskId:task.id},'放弃的一轮迟迟没有结束，不再为它占着用户和资源');
+    },this.lingerMaxMs);
+    timer.unref();
+    const release=()=>{clearTimeout(timer);this.lingering.delete(task.id);};
+    void ended.then(release,release);
   }
   constructor(public store:Store,public agent:AgentRunner,private downloader?:ResourceDownloader){}
-  notice(message:IncomingMessage,text:string){this.store.enqueue(`notice:${message.tenant}:${message.message}`,null,'NOTICE',{chat:message.chat,message:message.message,text});}
-  authorized(message:IncomingMessage){return authorized(message);}
+  authorized=authorized;
+  private noticeId(message:IncomingMessage){return `notice:${message.tenant}:${message.message}`;}
+  private notice(message:IncomingMessage,text:string){this.store.enqueue(this.noticeId(message),null,'NOTICE',{chat:message.chat,message:message.message,text});}
   private async refreshSessionName(session:UserSession){
     if(!this.downloader?.getUserName)return;
     try{const name=await this.downloader.getUserName(session.user_id);if(name)this.store.nameSession(session.id,name);}
@@ -68,6 +63,8 @@ export class TaskService {
     // Feishu may redeliver events that arrived while this service was not running; those are stale and must not run now.
     const lagMs=Date.now()+this.clockOffsetMs-(message.createdAt??0);
     if(message.createdAt&&(message.createdAt<this.startedAt+this.clockOffsetMs-STALE_GRACE_MS||lagMs>MAX_DELIVERY_LAG_MS)){log.info({message:message.message,lagMs},'忽略服务不可用期间发送、事后才送达的消息');return;}
+    // Notices also record messages handled without creating a task (including /new).
+    if(this.store.hasDelivery(this.noticeId(message)))return;
     // Without this there is no way to learn what to put in the allowlist, so the refusal says who the user is.
     if(!this.authorized(message)){this.notice(message,`尚未获授权，请联系管理员开通。\n你的 Open ID：${message.user}\n租户：${message.tenant}`);return;}
     if(message.error){this.notice(message,message.error);return;}
@@ -86,19 +83,12 @@ export class TaskService {
     if(!result.created)return;
     log.info({taskId:result.task.id},'任务已入队');
     void this.announce(message).catch(()=>{});
-    // A message sent while the user's previous one is unfinished goes into that one's turn (steering), instead of waiting for a turn of its own.
-    // Not into a task being stopped (/new, its time limit) or while /new is under way: it is then for what comes next. Nor when it needs a resource
-    // lock that task does not hold: running on its own, it gets the lock from the scheduler. Nor into a task of another chat (the user writes in
-    // a group while their private chat's task runs): its answer would go to that chat, and the turn's skills would take it for that chat's.
+    // Joining must keep the reply in its original chat and cannot acquire new resource locks.
     const previous=this.store.unfinished(message.tenant,message.user).filter(t=>t.id!==result.task.id&&t.status!=='STEERING').at(-1);
     const holds=(t:Task)=>{const held=JSON.parse(t.resources) as string[];return resources.every(r=>held.includes(r));};
     if(previous&&previous.chat_id===message.chat&&!previous.cancel_requested&&!this.paused(previous)&&holds(previous))
       void this.join(result.task,previous).catch(e=>log.warn({taskId:result.task.id,error:safeError(e)},'消息交给执行中的任务时出错'));
   }
-  /**
-   * Shows a submitted task on the console: who (their Feishu name, cached by the client, else the one their chat has, else the Open ID),
-   * where, and the start of what they wrote. It never holds up the task.
-   */
   private async announce(message:IncomingMessage){
     const looked=await this.downloader?.getUserName?.(message.user).catch(()=>undefined);
     const who=looked||this.store.knownName(message.tenant,message.user)||message.user;
@@ -108,34 +98,19 @@ export class TaskService {
   }
   /** True while /new replaces the user's conversation: their messages wait, so that none starts in the conversation being left. */
   paused(task:Task){return this.resetting.has(`${task.tenant_key}:${task.user_id}`);}
-  /**
-   * Hands a message sent while the user's previous one is unfinished to that task's turn: the agent takes it in while it works (it reads it
-   * after its current step) and the task answers both, on its card, where the message shows as a step. Until the turn has started the
-   * message waits for it. One the agent does not take (the turn ended first, or never started) goes back in the queue and runs on its own
-   * once the task is over, so nothing a user sends is lost. Messages are handed over in the order they came.
-   */
+  /** A message the previous turn cannot accept returns to the queue in arrival order. */
   private async join(task:Task,target:Task){
     // Claimed first: the scheduler leaves a message alone while it is being handed over.
     if(!this.store.claim(task.id,'QUEUED','STEERING'))return;
-    const steering=this.steeringFor(target.id),over=()=>terminal(this.store.get(target.id)?.status??'COMPLETED');
+    const steering=this.steeringFor(target.id);
     try{
-      await steering.serial(async()=>{
-        if(!await steering.ready(over))throw Error('前一条消息的任务已经结束');
-        const input=await this.joiningInput(this.store.get(task.id)!);
-        // Receiving the attachments can outlast the turn: the way in is asked for again once they are here.
-        const steer=await steering.ready(over);
-        if(!steer)throw Error('前一条消息的任务已经结束');
-        await steer(input);
-      });
+      await steering.join(()=>this.joiningInput(task,this.runs.get(target.id)?.signal));
     }catch(e){
       // Attachments it cannot take (too large, say) are refused at once, as for a message of its own, not after the running task.
       if(e instanceof InputRejected){log.info({taskId:task.id,error:e.message},'补充的消息的附件被拒收');this.store.transition(task.id,'FAILED',{error:e.message});return;}
       log.info({taskId:task.id,into:target.id,error:safeError(e)},'消息没能交给执行中的任务，改为单独执行');
       // Back in the queue, unless it ended meanwhile (/new cancels it).
       this.store.claim(task.id,'STEERING','QUEUED');return;
-    }finally{
-      // A task that ended without ever running leaves no turn to close its entry.
-      if(!this.runs.has(target.id)&&over())this.steering.delete(target.id);
     }
     this.store.transition(task.id,'STEERED');this.store.event(target.id,'STEERED',{taskId:task.id});
     log.info({taskId:task.id,into:target.id},'消息已交给执行中的任务');
@@ -146,23 +121,29 @@ export class TaskService {
     }
   }
   /** What a joining message gives the turn: its text and attachments as for a message of its own, received into the workspace the turn works in. */
-  private async joiningInput(task:Task){
+  private async joiningInput(task:Task,signal?:AbortSignal){
     if(this.store.inputs(task.id).length){
       if(!this.downloader)throw Error('附件下载服务不可用');
       const session=this.store.sessionFor(task),folder=userWorkspace(this.store,session);
       this.store.update(task.id,{workspace_path:folder,thread_id:session.thread_id});
-      await prepareInputs(this.store,this.store.get(task.id)!,this.downloader,sessionInputs(folder));
+      await prepareInputs(this.store,task,this.downloader,sessionInputs(folder),signal);
     }
     return agentInput(task.instruction,this.store.inputs(task.id));
   }
   /** /new: forget the conversation. A task still running is stopped first, so this is also how a user gets going again when one hangs. */
   private async newConversation(message:IncomingMessage){
-    const {tenant,user}=message,key=`${tenant}:${user}`,unfinished=this.store.unfinished(tenant,user);
-    // Until the conversation is replaced nothing of this user starts (see paused): what they send meanwhile is for the new one.
-    this.resetting.set(key,(this.resetting.get(key)??0)+1);
+    const {tenant,user}=message,key=`${tenant}:${user}`;
+    const pending=this.resetting.get(key)??new Set<string>();
+    if(pending.has(message.message))return;
+    pending.add(message.message);
+    this.resetting.set(key,pending);
     try{
-      // Waiting messages go first, so that none of them starts in the old conversation while the running task is being stopped.
-      for(const task of unfinished)if(waiting(task.status))this.store.transition(task.id,'CANCELLED',{error:''});
+      const unfinished=this.store.unfinished(tenant,user);
+      for(const task of unfinished)if(waiting(task.status)){
+        this.store.transition(task.id,'CANCELLED');
+        this.steering.get(task.id)?.close();
+        this.steering.delete(task.id);
+      }
       for(const task of unfinished){
         if(waiting(task.status))continue;
         this.store.update(task.id,{cancel_requested:1});
@@ -171,11 +152,15 @@ export class TaskService {
         this.store.transition(task.id,'INTERRUPTED',{error:''});
       }
       this.notice(message,this.store.resetSession(tenant,user)||unfinished.length?'已开始新的对话，之前的内容不再带入。':'还没有对话，直接发送任务即可。');
-    }finally{const left=this.resetting.get(key)!-1;if(left)this.resetting.set(key,left);else this.resetting.delete(key);}
+    }finally{
+      pending.delete(message.message);
+      if(!pending.size)this.resetting.delete(key);
+    }
   }
   /** The user's workspace: the agent's working directory, where what it makes is delivered from, and where the attachments arrive. */
-  private async prepare(task:Task){
+  private async prepare(task:Task,signal:AbortSignal){
     const named=this.store.sessionFor(task);await this.refreshSessionName(named);
+    signal.throwIfAborted();
     const session=this.store.session(named.id)!,folder=userWorkspace(this.store,session);
     await fs.mkdir(folder,{recursive:true});
     if(session.workspace_path!==folder)this.store.setSessionWorkspace(session.id,folder);
@@ -183,10 +168,10 @@ export class TaskService {
     if(this.store.inputs(task.id).length){
       if(!this.downloader)throw Error('附件下载服务不可用');
       this.store.update(task.id,{progress:'正在接收附件'});this.store.enqueue(`view:${task.id}`,task.id,'VIEW',{});
-      await prepareInputs(this.store,task,this.downloader,sessionInputs(folder));
+      await prepareInputs(this.store,task,this.downloader,sessionInputs(folder),signal);
       this.store.update(task.id,{progress:''});
     }
-    return {session:this.store.session(session.id)!,folder};
+    return {session,folder};
   }
   async start(task:Task){
     if(this.stopping||this.runs.has(task.id))return;
@@ -195,20 +180,23 @@ export class TaskService {
     let turn:Turn|undefined;
     try{
       if(this.store.get(task.id)?.cancel_requested){this.store.transition(task.id,'CANCELLED');return;}
-      const {session,folder}=await this.prepare(task);
+      const {session,folder}=await this.prepare(task,abort.signal);
       const current=this.store.get(task.id)!;
-      if(current.cancel_requested||abort.signal.aborted||terminal(current.status)){if(!terminal(current.status))this.store.transition(task.id,this.stopping?'FAILED':'CANCELLED',this.stopping?{error:BOT_DOWN}:{});return;}
+      abort.signal.throwIfAborted();
+      if(terminal(current.status))return;
+      if(current.cancel_requested){this.store.transition(task.id,'CANCELLED');return;}
       const input=await agentInput(current.instruction,this.store.inputs(task.id));
+      abort.signal.throwIfAborted();
       // From here on the input has been handed over, and the task is never started a second time.
       this.store.event(task.id,'SUBMITTED',{});
       turn=new Turn();steering.turn=turn;
-      await this.execute(this.store.get(task.id)!,session,folder,input,turn,abort.signal,steering);
+      await this.execute(current,session,folder,input,turn,abort.signal,steering);
     }catch(e){
       const current=this.store.get(task.id);
       if(!current||terminal(current.status))return;
       if(abort.signal.aborted&&!this.stopping){
         // The user stopped it: what the agent had said by then stays on the card.
-        this.finish(current,turn,this.store.submitted(task.id)?'INTERRUPTED':'CANCELLED');
+        this.finish(current,turn,turn?'INTERRUPTED':'CANCELLED');
       }else{
         log.warn({taskId:task.id,error:safeError(e)},this.stopping?'服务停止，任务中断':'智能体执行失败');
         this.finish(current,turn,'FAILED',e instanceof InputRejected&&!this.stopping?e.message:BOT_DOWN);
@@ -219,68 +207,63 @@ export class TaskService {
   }
   /** Runs one turn and ends the task by its outcome. */
   private async execute(task:Task,session:UserSession,folder:string,input:AgentInput,turn:Turn,signal:AbortSignal,steering:Steering){
-    let threadId=session.thread_id,received=false;
-    for(let renewed=false;;){
-      try{
-        // The user's own folder (not the workspace in it), Open ID and the chat the message came from are what skills serve this turn with.
-        const user={dir:userDirectory(this.store,session),openId:session.user_id,chat:task.chat_id,chatType:this.chatTypes.get(task.chat_id)};
-        const done=new AbortController();let timer:NodeJS.Timeout|undefined,giveUp=()=>{};
-        const gaveUp=new Promise<undefined>(resolve=>{giveUp=()=>resolve(undefined);});
-        // Once the turn has reported its end, or the task was stopped (/new, its time limit, the service stopping), the events are waited for
-        // only a little longer: winding down can hang on what a command left running (a browser waiting for a QR scan, say). What is still on
-        // its way then is dropped.
-        const stop=()=>{timer??=setTimeout(()=>{done.abort();giveUp();},this.exitWaitMs);};
-        signal.addEventListener('abort',stop,{once:true});if(signal.aborted)stop();
-        const events=this.agent.run({sessionId:threadId,cwd:folder,input,signal:AbortSignal.any([signal,done.signal]),abandon:done.signal,user,steerable:steer=>steering.offer(steer)})[Symbol.asyncIterator]();
-        let over=false;
+    const user={dir:userDirectory(this.store,session),openId:session.user_id,chat:task.chat_id,chatType:this.chatTypes.get(task.chat_id)};
+    const abandon=new AbortController();
+    const job={cwd:folder,input,user,signal:AbortSignal.any([signal,abandon.signal]),abandon:abandon.signal,steerable:steering.offer.bind(steering)};
+    // Race the entire iterator once. Its cleanup can hang after cancellation or a result.
+    let timer:NodeJS.Timeout|undefined;
+    const stop=()=>{timer??=setTimeout(()=>abandon.abort(),this.exitWaitMs);};
+    const deadline=new Promise<void>(resolve=>abandon.signal.addEventListener('abort',()=>resolve(),{once:true}));
+    signal.throwIfAborted();
+    signal.addEventListener('abort',stop,{once:true});
+    const read=async()=>{
+      let received=false;
+      for(;;){
         try{
-          for(;;){
-            const next=events.next();
-            const event=await Promise.race([next,gaveUp]);
-            if(!event){next.catch(()=>{});break;}
-            if(event.done){over=true;break;}
-            received=true;this.onEvent(task,session,turn,event.value);
+          for await(const event of this.agent.run({...job,sessionId:session.thread_id})){
+            if(job.signal.aborted)return;
+            if(!received)this.store.transition(task.id,'RUNNING');
+            received=true;
+            try{this.onEvent(task,session,turn,event);}
+            catch(e){stop();throw e;}
             if(turn.state!=='running')stop();
           }
-        }finally{
-          clearTimeout(timer);signal.removeEventListener('abort',stop);
-          // Left early (an event that could not be recorded, say), the turn still ends: returning the iterator runs the runner's cleanup, which
-          // stops the turn. Otherwise the agent would go on with it after the task has failed. Until that cleanup is done, the task still holds
-          // its user and resources (see lingering).
-          const ending=Promise.resolve(events.return?.(undefined));
-          if(over)void ending.catch(()=>{});else this.hold(task,ending);
+          return;
+        }catch(e){
+          // Only a missing session before the first event is safe to retry. Its replacement has no thread yet.
+          if(!session.thread_id||received||job.signal.aborted||!(e instanceof SessionMissing))throw e;
+          log.warn({taskId:task.id,threadId:session.thread_id},'原对话已不存在，改用新对话');
+          session=this.store.renewSession(task,'missing');
+          this.store.setSessionWorkspace(session.id,folder);
         }
-        break;
-      }catch(e){
-        // Something failing as the turn winds down after it reported its end: the turn's own report is what counts.
-        if(turn.state!=='running'){log.debug({taskId:task.id,error:safeError(e)},'本轮结束后收尾出错');break;}
-        // The chat this conversation continues is gone (pi's home was emptied, or it is a chat of the Codex used before). That is found before
-        // anything is sent, so the task goes on in a new chat.
-        if(!threadId||renewed||received||!(e instanceof SessionMissing))throw e;
-        log.warn({taskId:task.id,threadId},'原对话已不存在，改用新对话');
-        session=this.store.renewSession(this.store.get(task.id)!,'missing');this.store.setSessionWorkspace(session.id,folder);
-        threadId=null;renewed=true;
       }
+    };
+    const run=read();
+    try{await Promise.race([run,deadline]);}
+    catch(e){
+      if(turn.state==='running')throw e;
+      log.debug({taskId:task.id,error:safeError(e)},'本轮结束后收尾出错');
+    }finally{
+      signal.removeEventListener('abort',stop);
+      clearTimeout(timer);
+      if(abandon.signal.aborted)this.hold(task,run);
     }
     if(turn.state==='running'){
       // Stopped on request, the turn may end without an error of its own.
       signal.throwIfAborted();
-      log.warn({taskId:task.id},'智能体没有给出本轮的结果就结束了');this.finish(this.store.get(task.id)!,turn,'FAILED',BOT_DOWN);return;
+      log.warn({taskId:task.id},'智能体没有给出本轮的结果就结束了');this.finish(task,turn,'FAILED',BOT_DOWN);return;
     }
     if(turn.state==='failed')log.warn({taskId:task.id,error:turn.error},'智能体本轮失败');
-    this.finish(this.store.get(task.id)!,turn,turn.state==='completed'?'COMPLETED':'FAILED',AUTH_FAILURE.test(turn.error)?BOT_DOWN:turn.error);
+    this.finish(task,turn,turn.state==='completed'?'COMPLETED':'FAILED',AUTH_FAILURE.test(turn.error)?BOT_DOWN:turn.error);
   }
   private onEvent(task:Task,session:UserSession,turn:Turn,event:TurnEvent){
     if(event.type==='session'){
       if(!session.thread_id)this.store.bindSession(session.id,event.id);
       this.store.update(task.id,{thread_id:event.id});
     }
-    const changed=turn.apply(event);
-    if(this.store.get(task.id)?.status==='STARTING')this.store.transition(task.id,'RUNNING');
-    // The end of the turn is handled by finish.
-    const steps=JSON.stringify(turn.steps);
-    if(changed&&turn.state==='running'&&this.store.get(task.id)!.steps!==steps){
-      this.store.update(task.id,{progress:turn.progress,steps});this.store.enqueue(`view:${task.id}`,task.id,'VIEW',{});
+    if(turn.apply(event)&&turn.state==='running'){
+      this.store.update(task.id,{progress:turn.progress,steps:JSON.stringify(turn.steps)});
+      if(event.type==='message')this.store.enqueue(`view:${task.id}`,task.id,'VIEW',{});
     }
   }
   /** Ends the task; the final transition is what delivers the reply and the files. */
@@ -291,5 +274,10 @@ export class TaskService {
   /** Stops the task's turn; false when nothing is running it. */
   interrupt(task:Task){const run=this.runs.get(task.id);run?.abort();return !!run;}
   /** Service shutdown: every turn ends, and its task is finished as failed, so no card is left saying "running". */
-  stop(){this.stopping=true;for(const run of this.runs.values())run.abort();}
+  stop(){
+    this.stopping=true;
+    for(const run of this.runs.values())run.abort();
+    for(const steering of this.steering.values())steering.close();
+    this.steering.clear();
+  }
 }

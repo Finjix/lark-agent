@@ -4,7 +4,6 @@ import {
   createAgentSession,createBashToolDefinition,createExtensionRuntime,loadSkillsFromDir,ModelRuntime,SessionManager,SettingsManager,VERSION,
   type AgentSession,type AgentSessionEvent,type ResourceLoader,type Skill,type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import type {Model} from '@earendil-works/pi-ai';
 import {authFile,config} from '../config.js';
 import {log} from '../log.js';
 import {skillEnv,type SkillUser} from './environment.js';
@@ -58,13 +57,7 @@ class Channel<T> {
   }
 }
 
-/**
- * Runs the users' turns with the pi coding agent, in this process: one pi session per turn, made for that turn's workspace and user and
- * disposed of at its end, continuing the user's chat (a JSONL file in <project>/data/pi/sessions). Every turn gets the skills in <project>/skills,
- * pi's read, bash, edit and write tools (bash with the user's environment, see skillEnv), the agent's own Feishu tools (see feishu.ts) and the
- * instructions of agentInstructions; nothing of
- * the machine's own pi (~/.pi) is read. The model is the configured one, reached with the ChatGPT login of `start.cmd login`.
- */
+/** One pi session per turn, continuing the user's JSONL chat with the project's own skills and login. */
 export class AgentRunner {
   ready=false;error='';readonly version=VERSION;
   skills:Skill[]=[];
@@ -86,16 +79,17 @@ export class AgentRunner {
     for(const d of diagnostics)log.warn({diagnostic:d},'技能有问题');
     return this.skills=skills;
   }
-  private async model():Promise<Model<any>>{
-    const model=(await this.models()).getModel(this.provider,this.modelId);
+  private async model(){
+    const modelRuntime=await this.models();
+    const model=modelRuntime.getModel(this.provider,this.modelId);
     if(!model)throw Error(`找不到模型 ${this.provider}/${this.modelId}（.env 的 AGENT_PROVIDER / AGENT_MODEL）`);
-    return model;
+    return {model,modelRuntime};
   }
   /** Whether a task can run: the model is known and its provider has a login. */
   async probe(){
     try{
-      await this.model();
-      const auth=await (await this.models()).checkAuth(this.provider);
+      const {modelRuntime}=await this.model();
+      const auth=await modelRuntime.checkAuth(this.provider);
       if(!auth)throw Error(`还没有登录 ChatGPT（${this.provider}），请运行 start.cmd login`);
       this.ready=true;this.error='';
     }catch(e){this.ready=false;this.error=(e as Error).message;}
@@ -114,12 +108,15 @@ export class AgentRunner {
     if(!job.sessionId)return SessionManager.create(job.cwd,this.sessionsDir);
     // Found by its id alone (pi names the file <time>_<id>.jsonl): pi's own lookup also wants the folder the chat was started in, so a moved
     // project would lose every chat. It goes on in the workspace of now.
-    const id=job.sessionId,name=(()=>{try{return readdirSync(this.sessionsDir).find(f=>f.endsWith(`_${id}.jsonl`));}catch{return undefined;}})();
+    const id=job.sessionId;
+    let name:string|undefined;
+    try{name=readdirSync(this.sessionsDir).find(f=>f.endsWith(`_${id}.jsonl`));}
+    catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
     if(!name)throw new SessionMissing(id);
     return SessionManager.open(path.join(this.sessionsDir,name),this.sessionsDir,job.cwd);
   }
   private async session(job:TurnJob):Promise<AgentSession>{
-    const [model,modelRuntime]=await Promise.all([this.model(),this.models()]);
+    const {model,modelRuntime}=await this.model();
     const {session}=await createAgentSession({
       cwd:job.cwd,agentDir:config.agentHome,model,thinkingLevel:this.thinking,modelRuntime,resourceLoader:this.resources(this.loadSkills()),
       tools:['read','bash','edit','write',...FEISHU_TOOLS],
@@ -166,6 +163,7 @@ export class AgentRunner {
           const exit=event.result?.structuredContent?.exit_code;
           events.push({type:'tool',id:event.toolCallId,name:event.toolName,args:args.get(event.toolCallId)??{},status:event.isError?'failed':'done',
             output:textOf(event.result?.content),...(typeof exit==='number'?{exit}:{})});
+          args.delete(event.toolCallId);
           return;
         }
         case 'agent_settled':settled=true;for(const h of handed.splice(0))h.refused(new SteerRefused());return;
@@ -193,21 +191,24 @@ export class AgentRunner {
         let hand!:typeof handed[number];
         const taken=new Promise<void>((resolve,reject)=>{hand={taken:resolve,refused:reject};});
         handed.push(hand);
-        try{await session.steer(input.text,input.images.length?input.images:undefined);}
-        catch(e){handed.splice(handed.indexOf(hand),1);throw e;}
-        await taken;
+        try{await Promise.all([session.steer(input.text,input.images.length?input.images:undefined),taken]);}
+        catch(e){
+          const index=handed.indexOf(hand);
+          if(index>=0)handed.splice(index,1);
+          throw e;
+        }
       });
       yield* events.drain();
       if(job.abandon?.aborted)throw Error('本轮已放弃，未等智能体结束');
-      await Promise.race([run,given]);
-      if(job.abandon?.aborted)throw Error('本轮已放弃，未等智能体结束');
+      await run;
     }finally{
-      finished=true;job.steerable?.(undefined);job.signal.removeEventListener('abort',abort);job.abandon?.removeEventListener('abort',abandon);unsubscribe();
+      finished=true;job.steerable?.(undefined);job.signal.removeEventListener('abort',abort);unsubscribe();
       for(const h of handed.splice(0))h.refused(new SteerRefused());
       // An abort that hangs as the run does is not waited for once the turn is given up on.
       if(!settled)await Promise.race([session.abort().catch(()=>{}),given]);
+      job.abandon?.removeEventListener('abort',abandon);
       session.dispose();
     }
   }
-  close(){void this.runtime?.then(r=>r.settleCredentialWrites()).catch(()=>{});}
+  async close(){await (await this.runtime)?.settleCredentialWrites();}
 }

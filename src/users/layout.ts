@@ -20,3 +20,15 @@ export const userWorkspace=(store:Store,session:Pick<UserSession,'tenant_key'|'u
 
 /** Where the attachments a user sends arrive, inside their workspace. */
 export const sessionInputs=(sessionRoot:string)=>path.join(sessionRoot,'input');
+
+/** Compare paths in the same form (both resolved or both real paths). */
+export function inside(root:string,file:string){
+  const rel=path.relative(root,file);
+  return !!rel&&rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel);
+}
+
+/** A path under a workspace may use the Windows short name or the expanded one. */
+export function workspaceFile(workspace:string,root:string,file:string){
+  if(inside(root,file))return path.normalize(file);
+  if(inside(workspace,file))return path.join(root,path.relative(workspace,file));
+}

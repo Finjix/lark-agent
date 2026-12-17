@@ -1,4 +1,5 @@
-import type {Steer} from '../agent/runner.js';
+import {SteerRefused,type Steer} from '../agent/runner.js';
+import type {AgentInput} from '../agent/input.js';
 import type {Turn} from '../agent/turn.js';
 
 /**
@@ -9,21 +10,25 @@ import type {Turn} from '../agent/turn.js';
 export class Steering {
   /** The turn's steps, which show what the user added. */
   turn?:Turn;
-  private steer?:Steer;private closed=false;private waiters:(()=>void)[]=[];private tail:Promise<unknown>=Promise.resolve();
-  offer(steer:Steer|undefined){if(this.closed)return;this.steer=steer;if(steer)this.wake();}
-  close(){this.closed=true;this.steer=undefined;this.wake();}
-  private wake(){for(const waiter of [...this.waiters])waiter();}
-  /**
-   * The way into the turn once there is one; undefined once the task is over. `over` is asked every second too, for a task that ends without
-   * ever having started (cancelled while queued, say).
-   */
-  async ready(over:()=>boolean):Promise<Steer|undefined>{
-    while(!this.steer&&!this.closed&&!over())await new Promise<void>(resolve=>{
-      const done=()=>{clearTimeout(timer);this.waiters=this.waiters.filter(w=>w!==done);resolve();};
-      const timer=setTimeout(done,1000);timer.unref();this.waiters.push(done);
+  private steer?:Steer;
+  private wake!:()=>void;
+  private tail=new Promise<void>(resolve=>{this.wake=resolve;});
+
+  // One turn has one opportunity to accept messages. Closing also wakes messages
+  // whose target was cancelled before it could start.
+  offer(steer:Steer|undefined){this.steer=steer;this.wake();}
+  close(){this.offer(undefined);}
+
+  join(input:()=>Promise<AgentInput>){
+    const run=this.tail.then(async()=>{
+      const steer=this.steer;
+      if(!steer)throw new SteerRefused();
+      const message=await input();
+      // A download can outlast the turn.
+      if(this.steer!==steer)throw new SteerRefused();
+      await steer(message);
     });
-    return this.closed?undefined:this.steer;
+    this.tail=run.catch(()=>{});
+    return run;
   }
-  /** Runs `hand` after every hand-over before it. */
-  serial<T>(hand:()=>Promise<T>):Promise<T>{const run=this.tail.then(hand);this.tail=run.catch(()=>{});return run;}
 }

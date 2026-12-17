@@ -186,6 +186,8 @@ test('pruneOf reads metadata.prune from the frontmatter only',()=>{
   assert.equal(pruneOf('---\nname: a\nprune: scripts/x.py\n---\n'),undefined,'not under metadata');
   assert.equal(pruneOf('---\nname: a\n---\nmetadata:\n  prune: scripts/x.py\n'),undefined,'not in the body');
   assert.equal(pruneOf('# no frontmatter'),undefined);
+  assert.equal(pruneOf('---\nmetadata: {prune: scripts/x.py prune} # comment\n---\n'),'scripts/x.py prune');
+  assert.equal(pruneOf('---\nmetadata:\n  prune: false\n---\n'),undefined);
 });
 
 test('task records are forgotten long after the task ended, unless a delivery is still to go; current chats stay',async()=>{

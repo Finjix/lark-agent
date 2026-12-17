@@ -43,6 +43,7 @@ function setup(script,{downloader}={}){
   };
   return {store,agent,service,run};
 }
+const submitted=(store,id)=>!!store.db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='SUBMITTED'").get(id);
 const notices=store=>store.db.prepare("SELECT payload FROM delivery_outbox WHERE kind='NOTICE' ORDER BY rowid").all().map(r=>JSON.parse(r.payload).text);
 
 // ---- what a turn looks like on a card
@@ -143,6 +144,14 @@ const collect=async(runner,job)=>{const events=[];for await(const event of runne
 const lastUser=context=>context.messages.filter(m=>m.role==='user').at(-1);
 const textIn=message=>typeof message.content==='string'?message.content:message.content.filter(c=>c.type==='text').map(c=>c.text).join('');
 
+test('an unreadable session directory must not reset an existing conversation',async()=>{
+  const {runner,cwd,done}=await fakeRunner();
+  try{
+    await fs.writeFile(runner.sessionsDir,'not a directory');
+    await assert.rejects(collect(runner,{cwd,sessionId:'old'}),{code:'ENOTDIR'});
+  }finally{await done();}
+});
+
 test('the agent is ready once its model is known and has a login',async()=>{
   const {runner,home,done}=await fakeRunner();
   try{
@@ -213,6 +222,8 @@ test('the Feishu tools run the agent\'s Feishu module as the user, and say what 
     // A module that says nothing is a refusal, not a crash.
     const mute=path.join(dir,'mute.py');await fs.writeFile(mute,'import sys\nsys.exit(1)\n');
     assert.deepEqual(await runFeishu(['login','check'],{cwd:dir,user,entry:mute}),{status:'blocked',reason:'飞书模块没有给出结果'});
+    await fs.writeFile(mute,'import json\nprint(json.dumps({"data": "中" * 70000}, ensure_ascii=False))\n');
+    assert.equal((await runFeishu([],{cwd:dir,user,entry:mute})).data,'中'.repeat(70000));
   }finally{await fs.rm(dir,{recursive:true,force:true});}
 });
 test('the real module refuses the login QR in a group chat',async()=>{
@@ -323,7 +334,7 @@ test('a task runs in the user\'s workspace as a new chat, is bound to it, and en
   assert.equal(session.thread_id,'thread-1');assert.equal(first.thread_id,'thread-1');
   assert.equal(job.cwd,session.workspace_path);assert.equal(path.basename(job.cwd),'workspace');assert(job.cwd.startsWith(config.user),'inside user/');
   assert.equal(first.workspace_path,job.cwd,'what the agent makes in its working folder is what is delivered');assert((await fs.stat(first.workspace_path)).isDirectory(),'the folder exists before the agent starts');
-  assert(store.submitted(first.id));
+  assert(submitted(store,first.id));
   const second=await run('m2');
   assert.equal(agent.jobs[1].sessionId,'thread-1','the same chat continues');assert.equal(agent.jobs[1].cwd,job.cwd);
   assert.equal(second.result,'第2次的答案');assert.equal(store.session(second.session_id).thread_id,'thread-1','a resumed chat keeps its binding');
@@ -498,9 +509,23 @@ test('the task timeout stops the run, as /new does',async()=>{
   const saved=config.TASK_TIMEOUT_MS;config.TASK_TIMEOUT_MS=50;
   try{
     service.agent.ready=true;const task=store.create(input()).task;const scheduler=new Scheduler(service);scheduler.tick();
-    await until(()=>store.get(task.id).status==='RUNNING');await new Promise(r=>setTimeout(r,80));scheduler.tick();
+    await until(()=>store.get(task.id).status==='RUNNING');await new Promise(r=>setTimeout(r,80));
+    service.agent.ready=false; // A failed availability probe must not disable timeouts of tasks already running.
+    scheduler.tick();
     await until(()=>store.get(task.id).status==='INTERRUPTED');assert.equal(store.get(task.id).cancel_requested,1);await scheduler.stop();
   }finally{config.TASK_TIMEOUT_MS=saved;store.close();}
+});
+
+test('scheduler shutdown interrupts a running turn before waiting for it',async()=>{
+  const {store,service}=setup(async function*(job){yield started('th');await untilAborted(job.signal);});
+  const task=store.create(input()).task,scheduler=new Scheduler(service);
+  service.agent.ready=true;scheduler.tick();
+  await until(()=>store.get(task.id).status==='RUNNING');
+  const stopping=scheduler.stop();
+  try{
+    await until(()=>store.get(task.id).status==='FAILED');
+    assert.equal(store.get(task.id).error,BOT_DOWN);
+  }finally{service.stop();await stopping;store.close();}
 });
 
 test('stopping the service ends every turn and finishes its task as failed, so no card keeps saying "running"',async()=>{
@@ -553,7 +578,7 @@ test('attachments are saved in the workspace before the agent starts; images go 
   // A download that fails ends the task before the agent hears of it.
   const bad=setup(async function*(){assert.fail('the agent must not start');},{downloader:{downloadResource:async()=>{throw Error('缺少 im:resource 权限');}}});
   const t2=bad.store.create(input('m1','u1'),[],[{kind:'file',key:'f',name:'a.pdf'}]).task;bad.store.transition(t2.id,'STARTING');await bad.service.start(bad.store.get(t2.id));
-  assert.equal(bad.store.get(t2.id).status,'FAILED');assert.equal(bad.store.get(t2.id).error,BOT_DOWN);assert.equal(bad.agent.jobs.length,0);assert(!bad.store.submitted(t2.id));
+  assert.equal(bad.store.get(t2.id).status,'FAILED');assert.equal(bad.store.get(t2.id).error,BOT_DOWN);assert.equal(bad.agent.jobs.length,0);assert(!submitted(bad.store,t2.id));
   store.close();bad.store.close();
 });
 
@@ -677,7 +702,8 @@ test('the files of a message sent meanwhile arrive in the workspace the turn wor
   const {task,done}=await running(kit);
   await kit.service.receive(sent('m2','',{attachments:[{kind:'file',key:'z',name:'玩法AI迭代素材.zip'},{kind:'image',key:'i',name:'封面.png'}]}));await done;
   const joined=kit.store.taskForMessage('t','m2'),files=kit.store.inputs(joined.id).map(i=>i.path),{text,images}=handed[0];
-  assert.equal(joined.status,'STEERED');assert(files.every(f=>path.dirname(f)===path.join(fsSync.realpathSync(kit.store.get(task.id).workspace_path),'input')),"in the workspace's input/");
+  const directory=await fs.realpath(path.join(kit.store.get(task.id).workspace_path,'input'));
+  assert.equal(joined.status,'STEERED');assert(files.every(f=>path.dirname(f)===directory),"in the workspace's input/");
   assert(files.every(f=>text.includes(f.replaceAll('\\','/'))),'listed by path, as for a message of its own');assert.deepEqual(images.map(i=>i.mimeType),['image/png']);
   assert.deepEqual(JSON.parse(kit.store.get(task.id).steps).find(s=>s.type==='user'),{id:`steer:${joined.id}`,type:'user',text:'',files:['玩法AI迭代素材.zip','封面.png']});
   assert(cardElements(kit.store.get(task.id),' ').some(e=>e.content==='➕ 补充：（附件）\n📎 玩法AI迭代素材.zip、封面.png'));

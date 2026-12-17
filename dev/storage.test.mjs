@@ -30,6 +30,35 @@ test('a lock timeout on BEGIN does not leave later transactions half-nested',asy
   assert.equal(db.prepare('SELECT count(*) c FROM x').get().c,2);db.close();await fs.rm(dir,{recursive:true,force:true});
 });
 
+test('an up-to-date store opens without competing for the write lock',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'lark-db-read-')),file=path.join(dir,'tasks.sqlite');
+  const first=new Store(file);
+  t.after(async()=>{first.close();await fs.rm(dir,{recursive:true,force:true});});
+  first.db.exec('BEGIN IMMEDIATE');
+  const reader=new Store(file);
+  try{assert.deepEqual(reader.list(),[]);}finally{reader.close();first.db.exec('ROLLBACK');}
+});
+
+test('pending files hold back cleanup, unrelated notices do not',()=>{
+  const s=memory(),task=s.create(input()).task;
+  s.transition(task.id,'COMPLETED');
+  s.enqueue('file',task.id,'FILE',{});s.enqueue('notice',null,'NOTICE',{});
+  for(const row of s.due())if(row.kind==='VIEW')s.ack(row.id,row.version);
+  const future=Date.now()+60000;
+  assert.deepEqual(s.expired(future),[]);
+  s.ack('file',1);assert.deepEqual(s.expired(future).map(t=>t.id),[task.id]);s.close();
+});
+
+test('a backlog of timer updates cannot starve a pending reply',()=>{
+  const s=memory();
+  const tasks=Array.from({length:24},(_,i)=>s.create(input('m'+i,'u'+i)).task);
+  s.db.exec("UPDATE delivery_outbox SET status='DELIVERED'");
+  s.enqueue('earlier',null,'NOTICE',{});
+  s.db.exec("UPDATE delivery_outbox SET next_attempt_at=1 WHERE id='earlier'");
+  for(const task of tasks)s.refreshCard(task.id);
+  assert.equal(s.due()[0].id,'earlier');s.close();
+});
+
 test('SQLite deduplicates within tenant, preserves recovery links and leaves a newer outbox generation pending',async()=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'lark-db-'));const file=path.join(dir,'test.sqlite');let s=new Store(file);
   const a=s.create(input());assert(a.created);assert.equal(s.create(input()).created,false);assert(s.create(input('m1','u1','t2')).created);

@@ -88,8 +88,30 @@ test('a failing run, one that outlasts its time and one still going when the ser
 
 test('started jobs run a little after the start, then on their interval',async()=>{
   const {dir,job}=await scriptJob(`import fs from 'node:fs';fs.appendFileSync('runs.txt','x');`);
-  const jobs=new Jobs(50);jobs.start([job]);
+  const jobs=new Jobs(50);jobs.update([job]);
   assert.equal(jobs.status()[0].runs,0,'not at once');
   await until(()=>jobs.status()[0].runs===1);
+  await jobs.stop();
+});
+
+test('rescheduling a running job reports its completion under the new schedule',async()=>{
+  const {job}=await scriptJob("console.log('done')");
+  const jobs=new Jobs();
+  jobs.update([job]);
+  const done=jobs.run(job);
+  jobs.update([{...job,everyMinutes:15}]);
+  await done;
+  const [state]=jobs.status();
+  assert.deepEqual([state.everyMinutes,state.running,state.runs,state.lastExit],[15,false,1,0]);
+  await jobs.stop();
+});
+
+test('failed launches count once and the next run can succeed',async()=>{
+  const {job}=await scriptJob(''),jobs=new Jobs();
+  await jobs.run({...job,command:path.join(job.cwd,'no-such-program')});
+  assert.match(jobs.status()[0].lastError,/启动失败/);
+  await jobs.run(job);
+  const [state]=jobs.status();
+  assert.deepEqual([state.running,state.runs,state.lastExit,state.lastError],[false,2,0,undefined]);
   await jobs.stop();
 });

@@ -29,14 +29,17 @@ test('whatever the agent leaves in the workspace is delivered even when the repl
   await fs.mkdir(path.join(workspace,'sub'),{recursive:true});
   await fs.writeFile(path.join(workspace,'report.txt'),'r');await fs.writeFile(path.join(workspace,'sub','data.csv'),'d');await fs.writeFile(path.join(workspace,'chart.png'),'p');
   await fs.writeFile(path.join(workspace,'.scratch'),'x');await fs.writeFile(path.join(dir,'elsewhere.txt'),'never');
-  const s=memory(),task=s.create(input()).task;s.transition(task.id,'COMPLETED',{started_at:task.created_at,workspace_path:workspace,result:`done, see [report](<${path.join(workspace,'report.txt')}>)`});
+  const s=memory(),task=s.create(input()).task;s.transition(task.id,'COMPLETED',{started_at:task.created_at-5000,workspace_path:workspace,result:`done, see [report](<${path.join(workspace,'report.txt')}>)`});
   const f={connected:true,raw:async(method,url)=>url.endsWith('/cards')?{card_id:'card'}:{},reply:async()=>({message_id:'message'}),upload:async()=>({file_key:'file'}),uploadImage:async()=>({image_key:'image'})};
   const delivery=new Delivery(s,f);await delivery.tick();
   const rows=s.db.prepare('SELECT name,kind FROM task_artifacts WHERE task_id=? ORDER BY name').all(task.id).map(r=>`${r.name}:${r.kind}`);
   assert.deepEqual(rows,['chart.png:image','data.csv:file','report.txt:file'],'linked and unlinked files once each; dotfiles and files outside the folder are not sent');
   await delivery.stop();s.close();await fs.rm(dir,{recursive:true});
   const many=await fs.mkdtemp(path.join(os.tmpdir(),'lark-scan-many-'));for(let n=0;n<25;n++)await fs.writeFile(path.join(many,`f${String(n).padStart(2,'0')}.txt`),'x');
-  assert.equal((await outputFiles(many)).length,10,'capped');await fs.rm(many,{recursive:true});
+  const linked=new Map([[path.join(many,'f00.txt'),'file']]);
+  const found=await outputFiles(many,undefined,linked);
+  assert.equal(found.length,10);assert(!linked.has(found[0]));assert.equal(path.basename(found.at(-1)),'f10.txt');
+  await fs.rm(many,{recursive:true});
 });
 
 test('hidden folders are not sent unless the reply links them',async()=>{
@@ -53,6 +56,8 @@ test('a task owns only the files that appeared in its folder while it ran',async
   assert.deepEqual(await names({from:now-5000,to:now+5000}),['report.txt'],'created during the task');
   assert.deepEqual(await names({from:now-60000,to:now-30000}),[],'a file of a later task is not this task\'s');
   assert.deepEqual(await names({from:now+30000,to:now+60000}),[],'a file from before the task started is not sent again');
+  assert.deepEqual(await names({from:now+1000,to:now+2000}),[],'a follow-up in a different chat a second later gets no earlier files');
+  assert.deepEqual(await names({from:now-3000,to:now-1000}),[],'a delayed delivery does not pick up the next task\'s files');
   // A copy keeps the old modification time but is a new file, so asking the agent to resend something still works.
   const old=path.join(dir,'old.txt');await fs.writeFile(old,'o');const past=new Date(now-86400000);await fs.utimes(old,past,past);
   const copy=path.join(dir,'copy.txt');await fs.copyFile(old,copy);
@@ -90,7 +95,7 @@ test('a link to a file outside the delivery folder is ignored without a notice a
 });
 
 test('a delivered file with parentheses in its name is sent, a link to a missing file inside the folder is still reported, links elsewhere are not',async()=>{
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'lark-links-')),workspace=path.join(dir,'workspace'),input_=path.join(dir,'input');await fs.mkdir(workspace);await fs.mkdir(input_);
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'lark-links-')),workspace=path.join(dir,'workspace'),input_=path.join(workspace,'input');await fs.mkdir(workspace);await fs.mkdir(input_);
   const named=path.join(workspace,'report (2).pdf'),mine=path.join(input_,'photo (2).png');await fs.writeFile(named,'r');await fs.writeFile(mine,'m');
   const s=memory(),task=s.create(input()).task;
   s.transition(task.id,'COMPLETED',{started_at:task.created_at,workspace_path:workspace,result:`[报告](<${named}>) [你的图](<${mine}>) [站内](/docs/intro) [丢失](<${path.join(workspace,'missing.txt')}>)`});
@@ -108,7 +113,7 @@ test('a linked file that cannot be sent is reported while the final reply is sti
   s.transition(task.id,'COMPLETED',{started_at:task.created_at,workspace_path:dir,thread_id:'thr',result:`这是最终答案，见 [素材](<${folder}>)`});
   const calls=[],fake={connected:true,raw:async(method,url,data)=>{calls.push({method,url,data});return url.endsWith('/cards')?{card_id:'card'}:{};},reply:async()=>({message_id:'m'})};
   const delivery=new Delivery(s,fake);await delivery.tick();
-  const final=calls.filter(c=>c.method==='PUT'&&c.data.card).map(c=>JSON.parse(c.data.card.data)).at(-1);
+  const final=JSON.parse(calls.find(c=>c.method==='POST').data.data);
   assert.match(final.body.elements[0].content,/^这是最终答案/);
   assert.equal(s.db.prepare('SELECT status FROM delivery_outbox WHERE id=?').get(`view:${task.id}`).status,'DELIVERED');
   assert(notices(s).some(t=>t.includes('素材')&&t.includes('附件未发送')&&t.includes('不是文件')));

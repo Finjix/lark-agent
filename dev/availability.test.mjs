@@ -23,6 +23,22 @@ test('while the agent is unavailable nothing is queued; the user gets one plain 
   store.close();
 });
 
+test('redelivery cannot run a refused message after recovery or reset the next conversation',async()=>{
+  const {store,service,agent}=setup(false);
+  await service.receive(message('down'));
+  store.ack('notice:t:down',1);
+  await service.receive(message('down'));
+  agent.ready=true;await service.receive(message('down'));
+  assert.equal(store.list().length,0);assert.equal(store.due().length,0);
+  const reset=message('reset','u1',{text:'/new'});
+  await service.receive(reset);
+  await service.receive(message('next'));
+  await service.receive(reset);
+  assert.equal(store.taskForMessage('t','next').status,'QUEUED');
+  assert.equal(notices(store).length,2);
+  store.close();
+});
+
 test('with the agent ready nothing extra is sent, for one user or several',async()=>{
   const {store,service}=setup(true);
   await service.receive(message('a1'));await service.receive(message('b1','u2'));await service.receive(message('c1','u3'));

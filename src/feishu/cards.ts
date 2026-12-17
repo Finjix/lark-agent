@@ -24,10 +24,7 @@ function tailParts(task:Task){
 export function renderTask(task:Task){
   // A message handed to the task that was running is answered on that task's card (where it shows as a step): it has no card of its own.
   if(task.status==='STEERING'||task.status==='STEERED')return '';
-  const parts:string[]=[];
-  if(withoutImages(task.progress))parts.push(limitText(withoutImages(task.progress),7000));
-  if(withoutImages(task.result))parts.push(limitText(withoutImages(task.result),12000));
-  parts.push(...tailParts(task));
+  const parts=[limitText(withoutImages(task.progress),7000),limitText(withoutImages(task.result),12000),...tailParts(task)].filter(Boolean);
   if(!parts.length&&task.status==='COMPLETED')parts.push('本轮已完成。');
   return limitText(parts.join('\n\n'),24000);
 }
@@ -54,15 +51,25 @@ function stepElement(step:Step,last:boolean){
   }
 }
 /** A card holds about 30 KB. When a long task has more than that, the oldest panels give up their contents first, then the oldest steps are left out. */
-function fit(elements:any[]){
-  const size=()=>Buffer.byteLength(JSON.stringify(elements));
-  for(const element of elements){if(size()<=CARD_BYTES)return elements;if(element.tag==='collapsible_panel')element.elements=[markdown('（内容已省略）')];}
+function fit(elements:NonNullable<ReturnType<typeof stepElement>>[]){
+  // Count each element and its separator once. Rendering runs on every timer tick.
+  const size=(element:unknown)=>Buffer.byteLength(JSON.stringify(element))+1;
+  const sizes=elements.map(size);
+  let bytes=sizes.reduce((sum,n)=>sum+n,1);
+  for(const [index,element] of elements.entries()){
+    if(bytes<=CARD_BYTES)return elements;
+    if(!('elements' in element))continue;
+    element.elements=[markdown('（内容已省略）')];
+    const reduced=size(element);
+    bytes-=sizes[index]-reduced;
+    sizes[index]=reduced;
+  }
   let omitted=0;
-  while(size()>CARD_BYTES&&elements.length>1){elements.shift();omitted++;}
-  return omitted?[markdown(`（前面 ${omitted} 步已省略）`),...elements]:elements;
+  while(bytes>CARD_BYTES&&omitted<elements.length-1)bytes-=sizes[omitted++];
+  return omitted?[markdown(`（前面 ${omitted} 步已省略）`),...elements.slice(omitted)]:elements;
 }
 export function cardElements(task:Task,content:string){
-  const steps=parseSteps(task),lastMessage=steps.map(s=>s.type).lastIndexOf('message');
+  const steps=parseSteps(task),lastMessage=steps.findLastIndex(s=>s.type==='message');
   const elements=steps.flatMap((step,i)=>{const element=stepElement(step,i===lastMessage);return element?[element]:[];});
   if(!elements.length)return [{tag:'markdown',element_id:'task_content',content:content||' '}];
   const tail=tailParts(task);if(tail.length)elements.push(markdown(tail.join('\n\n')));

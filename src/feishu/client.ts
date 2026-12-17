@@ -1,20 +1,17 @@
 import * as lark from '@larksuiteoapi/node-sdk';
 import {createReadStream,createWriteStream} from 'node:fs';
-import {once} from 'node:events';
-import {Transform} from 'node:stream';
+import {addAbortSignal} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {config} from '../config.js';
 import {log,safeError} from '../log.js';
 import {InputRejected,type IncomingMessage,type IncomingAttachment} from '../types.js';
 import {incomingMessage} from './incoming.js';
 
-/** Files and videos (a zip of a material folder, say) have no size limit; they are fetched in pieces. */
-export const MAX_INPUT_BYTES=Infinity;
 /** Images come whole, and Feishu serves them up to 100 MB. */
 export const MAX_IMAGE_BYTES=100*1024*1024;
 /** Feishu takes at most 32 MB per Range request. */
 const PIECE_BYTES=30*1024*1024,PIECE_TIMEOUT_MS=180000;
-const tooLarge=(limit:number)=>new InputRejected(`附件超过 ${limit>=1024**3?`${limit/1024**3} GB`:`${limit/1024**2} MB`} 接收上限，请拆分后分别发送`);
+const tooLarge=()=>new InputRejected('附件超过 100 MB 接收上限，请拆分后分别发送');
 
 export class FeishuError extends Error {constructor(message:string,public code:number){super(message);}}
 export function checked(response:any){
@@ -112,51 +109,51 @@ export class FeishuClient {
   }
   async upload(file:string,name:string){return this.protect(()=>this.sdk.im.file.create({data:{file_type:'stream',file_name:name,file:createReadStream(file)}}));}
   async uploadImage(file:string){return this.protect(()=>this.sdk.im.image.create({data:{image_type:'message',image:createReadStream(file)}}));}
-  /**
-   * Downloads one attachment of a message. Feishu serves a resource of 100 MB or more only in pieces (a Range of at most 32 MB each), so
-   * files come in 30 MB pieces appended to one file; images cannot be fetched in pieces and come whole.
-   */
-  async downloadResource(messageId:string,attachment:IncomingAttachment,destination:string){
+  /** A single pipeline owns the output and handles write errors and backpressure across all pieces. */
+  async downloadResource(messageId:string,attachment:IncomingAttachment,destination:string,signal?:AbortSignal){
     const request={path:{message_id:messageId,file_key:attachment.key},params:{type:attachment.kind}};
-    const limit=attachment.kind==='image'?MAX_IMAGE_BYTES:MAX_INPUT_BYTES;
-    const out=createWriteStream(destination,{flags:'wx'});
+    const resource=this.sdk.im.messageResource;
+    const image=attachment.kind==='image';
     let size=0,contentType='';
-    /** Appends one answer's body to the file, counting it against the limit and the time a piece may take. */
-    const append=async(stream:NodeJS.ReadableStream&{destroy?:()=>void})=>{
-      const counted=new Transform({transform(chunk:Buffer,_encoding,callback){size+=chunk.length;callback(size>limit?tooLarge(limit):null,chunk);}});
-      await pipeline(stream,counted,async function*(source){for await(const chunk of source)if(!out.write(chunk))await once(out,'drain');},{signal:AbortSignal.timeout(PIECE_TIMEOUT_MS)});
-    };
-    try{
-      if(attachment.kind==='image'){
-        const resource=await this.sdk.im.messageResource.get(request);
-        const stream=resource.getReadableStream();
-        if(Number(resource.headers['content-length'])>limit){stream.destroy();throw tooLarge(limit);}
-        contentType=String(resource.headers['content-type']??'');await append(stream);
-      }else{
-        for(let start=0,total=Infinity;start<total;){
-          let resource;
-          try{resource=await this.sdk.im.messageResource.get(request,{headers:{Range:`bytes=${start}-${start+PIECE_BYTES-1}`}});}
-          catch(e){
-            // A range past the end (an empty file) is an error to Feishu: the first piece is then asked for without one.
-            if(start>0)throw e;
-            resource=await this.sdk.im.messageResource.get(request);
-          }
-          const stream=resource.getReadableStream();
-          contentType||=String(resource.headers['content-type']??'');
-          const range=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(resource.headers['content-range']??''));
-          // An answer without a range is the whole file.
-          if(!range){if(Number(resource.headers['content-length'])>limit){stream.destroy();throw tooLarge(limit);}await append(stream);break;}
-          total=Number(range[3]);
-          if(total>limit){stream.destroy();throw tooLarge(limit);}
-          if(Number(range[1])!==start){stream.destroy();throw Error('附件分段下载的位置不符');}
-          await append(stream);
-          if(size!==Number(range[2])+1)throw Error('附件分段下载不完整');
-          start=size;
+    async function* pieces(){
+      let total:number|undefined;
+      do{
+        signal?.throwIfAborted();
+        let response;
+        try{
+          response=await resource.get(request,image?undefined:{headers:{Range:`bytes=${size}-${size+PIECE_BYTES-1}`}});
+        }catch(e){
+          const error=await downloadError(e);
+          // Feishu can reject the very first range of an empty file. Don't retry permission or network errors.
+          if(image||size||(![40009,234046].includes(error.code)&&(e as any)?.response?.status!==416))throw error;
+          response=await resource.get(request).catch(async cause=>{throw await downloadError(cause);});
         }
-      }
-      await new Promise<void>((resolve,reject)=>out.end((e?:Error|null)=>e?reject(e):resolve()));
-      return {size,contentType};
-    }catch(e){out.destroy();if(e instanceof InputRejected)throw e;throw await downloadError(e);}
+        const {headers}=response,stream=response.getReadableStream();
+        contentType||=String(headers['content-type']??'');
+        const range=headers['content-range'];
+        let expected:number|undefined;
+        try{
+          if(image&&Number(headers['content-length'])>MAX_IMAGE_BYTES)throw tooLarge();
+          if(!image&&(range!==undefined||size)){
+            const match=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(range));
+            if(!match||Number(match[1])!==size)throw Error('附件分段下载的位置不符');
+            expected=Number(match[2])+1;
+            total??=Number(match[3]);
+            if(expected<=size||expected>total||total!==Number(match[3]))throw Error('附件分段下载的大小不符');
+          }
+          addAbortSignal(AbortSignal.timeout(PIECE_TIMEOUT_MS),stream);
+          if(signal)addAbortSignal(signal,stream);
+          for await(const chunk of stream){
+            size+=chunk.length;
+            if(image&&size>MAX_IMAGE_BYTES)throw tooLarge();
+            yield chunk;
+          }
+          if(expected!==undefined&&size!==expected)throw Error('附件分段下载不完整');
+        }finally{stream.destroy();}
+      }while(total!==undefined&&size<total);
+    }
+    await pipeline(pieces(),createWriteStream(destination,{flags:'wx'}),{signal});
+    return {size,contentType};
   }
   close(){this.started=false;this.ws?.close({force:true});this.ws=undefined;}
 }

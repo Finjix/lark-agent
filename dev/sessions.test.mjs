@@ -90,6 +90,26 @@ test('cleanup removes inside the user\'s workspace only: a recorded path elsewhe
   s.close();await fs.rm(base,{recursive:true});
 });
 
+test('cleanup leaves a busy workspace and a path redirected through a junction alone',async t=>{
+  const base=await fs.mkdtemp(path.join(os.tmpdir(),'lark-user-busy-')),root=path.join(base,'workspace'),s=new Store(':memory:');
+  t.after(async()=>{s.close();await fs.rm(base,{recursive:true,force:true});});
+  await fs.mkdir(root);
+  const old=s.create(input()).task,active=s.create(input('next')).task;
+  bound(s,old,'thread',root);expired(s,old,'thread',root);
+  const file=path.join(root,'old.txt'),outside=path.join(base,'elsewhere','outside.txt');
+  await fs.mkdir(path.dirname(outside));
+  await fs.writeFile(file,'old');await fs.writeFile(outside,'keep');
+  artifact(s,old,'a',file);
+  await fs.symlink(path.dirname(outside),path.join(root,'link'),'junction');
+  artifact(s,old,'b',path.join(await fs.realpath(root),'link','outside.txt'));
+  delivered(s);
+  await cleanup(s,later());
+  assert(await exists(file));assert.equal(s.get(old.id).cleaned_at,null);
+  s.transition(active.id,'COMPLETED');
+  await cleanup(s,later());
+  assert(!await exists(file));assert.equal(await fs.readFile(outside,'utf8'),'keep');
+});
+
 test('a finished task that has nothing of its own to remove is done with at once, not looked at again every day',async()=>{
   const s=new Store(':memory:'),t=s.create(input('steered')).task;
   s.transition(t.id,'STEERED');s.update(t.id,{finished_at:1});delivered(s);

@@ -11,6 +11,9 @@ import {displayName} from '../users/naming.js';
  * more, and the user's next message starts a new one).
  */
 const VERSION=3,TAKEN_OVER=[1,2];
+export type OutboxRow={id:string;payload:string;attempts:number;version:number}&(
+  {kind:'NOTICE';task_id:string|null}|{kind:'VIEW'|'FILE';task_id:string}
+);
 export class Store {
   db: Database; private columns?:Set<string>;
   constructor(file:string){
@@ -19,8 +22,14 @@ export class Store {
     // Judged before anything is written to the file: a database this program cannot use is left exactly as it was.
     const version = this.db.pragma('user_version',{simple:true}) as number;
     if(version!==0&&version!==VERSION&&!TAKEN_OVER.includes(version)){this.db.close();throw Error(`数据库 ${file} 的版本（user_version=${version}）与程序（${VERSION}）不一致，不能使用`);}
-    this.db.pragma('journal_mode = WAL'); this.db.pragma('foreign_keys = OFF');
-    try{this.db.transaction(()=>{
+    try{
+      this.db.pragma('journal_mode = WAL');
+      this.db.pragma('foreign_keys = ON');
+      if(version!==VERSION)this.migrate();
+    }catch(e){this.db.close();throw e;}
+  }
+  private migrate(){
+    this.db.transaction(()=>{
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS tasks (
           id TEXT PRIMARY KEY, tenant_key TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
@@ -54,9 +63,7 @@ export class Store {
         CREATE TABLE IF NOT EXISTS user_dirs (tenant_key TEXT NOT NULL,user_id TEXT NOT NULL,name TEXT NOT NULL UNIQUE COLLATE NOCASE,created_at INTEGER NOT NULL,PRIMARY KEY(tenant_key,user_id));
       `);
       this.db.exec(`PRAGMA user_version = ${VERSION}`);
-    })();this.db.pragma('foreign_keys = ON');}
-    // The constructor fails as a whole: nothing of the setup is kept and the file is not left open.
-    catch(e){this.db.close();throw e;}
+    })();
   }
   get(id:string):Task|undefined {return this.db.prepare('SELECT * FROM tasks WHERE id=?').get(id) as Task|undefined;}
   session(id:string):UserSession|undefined{return this.db.prepare('SELECT * FROM user_sessions WHERE id=?').get(id) as UserSession|undefined;}
@@ -126,12 +133,8 @@ export class Store {
   list(status?:TaskStatus):Task[]{return (status?this.db.prepare('SELECT * FROM tasks WHERE status=? ORDER BY created_at,rowid').all(status):this.db.prepare('SELECT * FROM tasks ORDER BY created_at,rowid').all()) as unknown as Task[];}
   /** Messages that have not started (queued, or being handed to the running task), in the order they came. */
   waiting():Task[]{return this.db.prepare(`SELECT * FROM tasks WHERE status IN ${WAITING_SQL} ORDER BY created_at,rowid`).all() as unknown as Task[];}
-  /**
-   * Started but unfinished tasks. A message waiting to go into the running task's turn has not started: counted here, it would keep the
-   * scheduler from starting the very task it waits for. Filtered in SQL: finished tasks are never deleted, so scanning them on every tick would
-   * keep getting slower.
-   */
-  active():Task[]{return this.db.prepare(`SELECT * FROM tasks WHERE status NOT IN ${WAITING_SQL} AND status NOT IN ${TERMINAL_SQL} ORDER BY created_at,rowid`).all() as unknown as Task[];}
+  /** Match the queue index directly. Messages waiting to join a turn do not hold a lock. */
+  active():Task[]{return this.db.prepare("SELECT * FROM tasks WHERE status IN ('STARTING','RUNNING') ORDER BY created_at,rowid").all() as unknown as Task[];}
   /** True while the user has a task that has not finished (queued, being handed to the running one, starting or running). */
   busy(tenant:string,user:string):boolean {return !!this.db.prepare(`SELECT 1 FROM tasks WHERE tenant_key=? AND user_id=? AND status NOT IN ${TERMINAL_SQL} LIMIT 1`).get(tenant,user);}
   /** The user's tasks that have not ended, queued or running. */
@@ -139,7 +142,7 @@ export class Store {
   taskForMessage(tenant:string,messageId:string):Task|undefined{return this.db.prepare('SELECT * FROM tasks WHERE tenant_key=? AND source_message_id=?').get(tenant,messageId) as Task|undefined;}
   create(input:Pick<Task,'tenant_key'|'user_id'|'chat_id'|'source_message_id'|'instruction'>,resources:string[]=[],attachments:IncomingAttachment[]=[]){
     return this.db.transaction(()=>{
-      const existing=this.db.prepare('SELECT * FROM tasks WHERE tenant_key=? AND source_message_id=?').get(input.tenant_key,input.source_message_id) as Task|undefined;
+      const existing=this.taskForMessage(input.tenant_key,input.source_message_id);
       if(existing)return {task:existing,created:false};
       const id=randomUUID();
       this.db.prepare(`INSERT INTO tasks(id,tenant_key,user_id,chat_id,source_message_id,instruction,status,created_at,resources)
@@ -170,19 +173,27 @@ export class Store {
     })();
   }
   event(id:string,kind:string,payload:unknown){this.db.prepare('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)').run(id,kind,JSON.stringify(payload),Date.now());}
-  /** True once the user's input was handed to the agent; from then on the task may have changed things and is never started again. */
-  submitted(id:string):boolean{return !!this.db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='SUBMITTED' LIMIT 1").get(id);}
-  enqueue(id:string,taskId:string|null,kind:string,payload:unknown){
-    this.db.prepare(`INSERT INTO delivery_outbox(id,task_id,kind,payload) VALUES(?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,status='PENDING',next_attempt_at=0,
-      version=delivery_outbox.version+1,error=''`).run(id,taskId,kind,JSON.stringify(payload));
+  hasDelivery(id:string){return !!this.db.prepare('SELECT 1 FROM delivery_outbox WHERE id=?').get(id);}
+  /** Only cards change. Recollecting a file or notice must not reset its delivery or retry delay. */
+  enqueue(id:string,taskId:string|null,kind:OutboxRow['kind'],payload:unknown){
+    this.db.prepare(`INSERT INTO delivery_outbox(id,task_id,kind,payload,next_attempt_at) VALUES(?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,status='PENDING',
+      next_attempt_at=CASE WHEN status='PENDING' THEN next_attempt_at ELSE excluded.next_attempt_at END,
+      version=version+1,error='' WHERE excluded.kind='VIEW'`).run(id,taskId,kind,JSON.stringify(payload),Date.now());
+  }
+  /** A timer refresh joins the back of the queue. It never overrides a failure or a pending update. */
+  refreshCard(taskId:string){
+    this.db.prepare("UPDATE delivery_outbox SET status='PENDING',next_attempt_at=?,version=version+1 WHERE id=? AND status='DELIVERED'").run(Date.now(),`view:${taskId}`);
   }
   /** Rows ready to send; `files` limits them to uploads (true) or everything else (false). */
-  due(files?:boolean):any[]{return this.db.prepare(`SELECT * FROM delivery_outbox WHERE status IN ('PENDING','RETRYING') AND next_attempt_at<=?${files===undefined?'':` AND (kind='FILE')=${files?1:0}`} ORDER BY CASE WHEN kind='VIEW' THEN 0 ELSE 1 END,rowid LIMIT 20`).all(Date.now());}
-  ack(id:string,version:number){this.db.prepare("UPDATE delivery_outbox SET status='DELIVERED',error='' WHERE id=? AND version=?").run(id,version);}
-  retry(id:string,version:number,error:string,permanent=false){
+  due(files?:boolean):OutboxRow[]{
+    return this.db.prepare(`SELECT * FROM delivery_outbox WHERE status IN ('PENDING','RETRYING') AND next_attempt_at<=?
+      ${files===undefined?'':` AND (kind='FILE')=${files?1:0}`} ORDER BY next_attempt_at,rowid LIMIT 20`).all(Date.now()) as OutboxRow[];
+  }
+  ack(id:string,version:number){this.db.prepare("UPDATE delivery_outbox SET status='DELIVERED',attempts=0,error='' WHERE id=? AND version=?").run(id,version);}
+  retry({id,version,attempts}:OutboxRow,error:string,permanent=false){
     this.db.prepare(`UPDATE delivery_outbox SET attempts=attempts+1,status=?,error=?,next_attempt_at=? WHERE id=? AND version=?`).run(
-      permanent?'FAILED':'RETRYING',error,Date.now()+Math.min(300000,1000*2**Math.min(8,(this.db.prepare('SELECT attempts FROM delivery_outbox WHERE id=?').get(id) as any)?.attempts??0))+Math.random()*500,id,version);
+      permanent?'FAILED':'RETRYING',error,Date.now()+1000*2**Math.min(8,attempts)+Math.random()*500,id,version);
   }
   /**
    * Called once when the service starts. Whatever the previous run left behind is dead: the agent ran inside that process, so a task that was
@@ -202,8 +213,13 @@ export class Store {
       return {cancelled:Number(cancelled),dropped:Number(dropped),interrupted:running.length};
     })();
   }
-  /** Finished tasks whose files are still kept and whose retention period ended before `before`. */
-  expired(before:number):Task[]{return this.db.prepare(`SELECT * FROM tasks WHERE cleaned_at IS NULL AND finished_at IS NOT NULL AND finished_at<? AND status IN ${TERMINAL_SQL} ORDER BY finished_at`).all(before) as unknown as Task[];}
+  /** Files are eligible for cleanup only once all their deliveries have succeeded. */
+  expired(before:number){
+    return this.db.prepare(`SELECT id,tenant_key,user_id,session_id,workspace_path FROM tasks
+      WHERE cleaned_at IS NULL AND finished_at<? AND status IN ${TERMINAL_SQL}
+      AND id NOT IN (SELECT task_id FROM delivery_outbox WHERE task_id IS NOT NULL AND status!='DELIVERED')
+      ORDER BY finished_at`).all(before) as Pick<Task,'id'|'tenant_key'|'user_id'|'session_id'|'workspace_path'>[];
+  }
   /**
    * Forgets what is long over: finished tasks that ended before `before` (with their events, messages, files, inputs and deliveries) unless
    * one of their deliveries is still to go out, retired chats retired before it that no task refers to any more, and all but the newest

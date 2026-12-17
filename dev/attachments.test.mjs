@@ -6,7 +6,7 @@ import path from 'node:path';
 import {Readable} from 'node:stream';
 import {Store} from '../dist/storage/database.js';
 import {incomingMessage,FOLDER_HINT} from '../dist/feishu/incoming.js';
-import {FeishuClient,MAX_INPUT_BYTES,MAX_IMAGE_BYTES,downloadError} from '../dist/feishu/client.js';
+import {FeishuClient,MAX_IMAGE_BYTES,downloadError} from '../dist/feishu/client.js';
 import {config} from '../dist/config.js';
 import {prepareInputs,removeInputs,inputFilename} from '../dist/feishu/inputs.js';
 import {sessionInputs} from '../dist/users/layout.js';
@@ -130,6 +130,18 @@ test('inputs survive restart, use isolated safe filenames, and reach the agent o
   store.close();await fs.rm(chat,{recursive:true});
 });
 
+test('a redirected input directory cannot receive files or cause cleanup outside the workspace',async t=>{
+  const base=await fs.mkdtemp(path.join(os.tmpdir(),'lark-input-link-')),store=new Store(':memory:');
+  t.after(async()=>{store.close();await fs.rm(base,{recursive:true,force:true});});
+  const workspace=path.join(base,'workspace'),target=path.join(base,'target'),root=path.join(workspace,'input');
+  await fs.mkdir(workspace);await fs.mkdir(target);await fs.symlink(target,root,'junction');
+  const task=store.create(input,[],[image]).task;
+  await assert.rejects(prepareInputs(store,task,{},root),/附件目录/);
+  await fs.writeFile(path.join(target,'photo.jpg'),'keep');
+  await assert.rejects(removeInputs([path.join(root,'photo.jpg')],workspace),/不属于/);
+  assert.equal(await fs.readFile(path.join(target,'photo.jpg'),'utf8'),'keep');
+});
+
 test('download API uses the source message resource endpoint and enforces the streaming limit',async()=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'lark-stream-')),client=fakeClient();let payload;
   client.sdk.im.messageResource.get=async args=>{payload=args;return {headers:{'content-type':'image/png'},getReadableStream:()=>Readable.from([Buffer.from('PNG')])};};
@@ -197,7 +209,7 @@ function rangedResource(data,calls){
   };
 }
 
-test('files and videos over 100 MB come in Range pieces into one file; the limit is checked before anything is fetched',async()=>{
+test('files and videos come in Range pieces into one file, with a whole-file fallback for empty files',async()=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'lark-ranged-')),client=fakeClient();
   const video={kind:'file',key:'file_v3_video',name:'P01.mp4'};
   const data=Buffer.alloc(65*1024*1024);for(let i=0;i<data.length;i+=4096)data[i]=i%251;
@@ -209,9 +221,43 @@ test('files and videos over 100 MB come in Range pieces into one file; the limit
   // An empty file has no first piece to ask for: it comes without a range.
   calls=[];client.sdk.im.messageResource.get=rangedResource(Buffer.alloc(0),calls);
   assert.equal((await client.downloadResource('message',video,path.join(root,'empty.mp4'))).size,0);assert.deepEqual(calls,['bytes=0-31457279','whole']);
-  // Files have no size limit: a huge total is still asked for piece by piece.
-  assert.equal(MAX_INPUT_BYTES,Infinity);
   client.close();await fs.rm(root,{recursive:true});
+});
+
+test('a failed or inconsistent download is not retried as a whole file or silently concatenated',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'lark-parts-')),client=fakeClient();
+  t.after(async()=>{client.close();await fs.rm(root,{recursive:true,force:true});});
+  const file={kind:'file',key:'k',name:'file.zip'};
+  let calls=0;
+  client.sdk.im.messageResource.get=async()=>{
+    calls++;
+    throw {response:{data:{code:99991672,msg:'im:message:readonly'}}};
+  };
+  await assert.rejects(client.downloadResource('m',file,path.join(root,'denied')),e=>e.code===99991672);
+  assert.equal(calls,1);
+  for(const [i,range] of [undefined,'bytes 1-1/5','bytes 1-0/2','malformed'].entries()){
+    let first=true;
+    client.sdk.im.messageResource.get=async()=>{
+      const headers={'content-range':first?'bytes 0-0/2':range};first=false;
+      return {headers,getReadableStream:()=>Readable.from([Buffer.from('a')])};
+    };
+    await assert.rejects(client.downloadResource('m',file,path.join(root,`part-${i}`)),/分段/);
+  }
+  const existing=path.join(root,'existing');
+  await fs.writeFile(existing,'keep');
+  client.sdk.im.messageResource.get=rangedResource(Buffer.from('abc'),[]);
+  await assert.rejects(client.downloadResource('m',file,existing),{code:'EEXIST'});
+  assert.equal(await fs.readFile(existing,'utf8'),'keep');
+});
+
+test('cancelling during a download closes its stream and leaves no partial attachment',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'lark-cancel-')),client=fakeClient(),store=new Store(':memory:');
+  t.after(async()=>{client.close();store.close();await fs.rm(root,{recursive:true,force:true});});
+  const abort=new AbortController(),stream=new Readable({read(){abort.abort();}});
+  client.sdk.im.messageResource.get=async()=>({headers:{},getReadableStream:()=>stream});
+  const task=store.create(input,[],[image]).task;
+  await assert.rejects(prepareInputs(store,task,client,root,abort.signal),{name:'AbortError'});
+  assert(stream.destroyed);assert.deepEqual(await fs.readdir(root),[]);assert.equal(store.inputs(task.id)[0].path,null);
 });
 
 test('an attachment that is too large fails the task with its reason, not the generic one',async()=>{
