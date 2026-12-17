@@ -13,7 +13,7 @@ pi 的登录、对话等一切状态都放在项目自己的 `data/pi/` 里。�
 3. `start.cmd login`：用 ChatGPT 订阅（Plus/Pro）登录，在本机浏览器里完成；本机没人操作浏览器时用 `start.cmd login device`，按提示在任意设备上打开链接、输入代码。登录存在 `data/pi/auth.json`，令牌由 pi 自动续期，所有飞书用户共用这一个账号。`start.cmd logout` 退出。
 4. `start.cmd doctor` 自检，`start.cmd` 启动（首次自动 `npm ci`，每次先编译，再安装技能的 Python 依赖）。控制台显示“启动成功”即可用（控制台的内容见“运维”）。服务运行中执行 `start.cmd login` 也行，不用重启：智能体没就绪时服务每 10 秒检查一次，登录后 10 秒内生效。
 
-模型默认 `openai-codex/gpt-6.1-sol`、推理强度 `medium`，在 `.env` 的 `AGENT_PROVIDER` / `AGENT_MODEL` / `AGENT_THINKING` 里改，改后重启。ChatGPT 账号登录失效、额度用完等账号问题，用户只会看到“机器人罢工了”（额度用完时显示模型给的原因），原因写在日志里。
+模型默认 `openai-codex/gpt-6.3-astra`、推理强度 `medium`，在 `.env` 的 `AGENT_PROVIDER` / `AGENT_MODEL` / `AGENT_THINKING` 里改，改后重启。ChatGPT 账号登录失效、额度用完等账号问题，用户只会看到“机器人罢工了”（额度用完时显示模型给的原因），原因写在日志里。
 
 **换电脑**：把项目目录拿过去（`node_modules`、`dist` 不用），`npm install`，复制 `.env`，再 `start.cmd login`。运行中产生的一切都在 `data/`，要原样保留（任务记录、各用户的工作目录和技能数据、对话上下文、技能共用的数据如 audit-auto 的审核群规范）就把整个 `data/` 一并复制；只想保留其中一部分时，分别是 `data/user/`、`data/pi/sessions`、`data/shared/`。
 
@@ -178,7 +178,7 @@ start.cmd retry-delivery <任务ID|all>  :: 重试失败的投递，不重跑任
 
 ## 版本
 
-`@earendil-works/pi-coding-agent` 和 `@earendil-works/pi-ai` 固定同一版本（现为 1.5.2），升级时两个一起改。任务通过 SDK 的 `createAgentSession` 执行（`prompt` 开始一轮，执行期间的消息用 `steer`，`/new` 用 `abort`），`src/agent/runner.ts` 把会话事件换成本项目的步骤（`src/agent/turn.ts`），卡片由这些步骤生成。升级后看一下 pi 的 CHANGELOG 里 SDK、会话事件和 `openai-codex` 登录有没有变化，再跑 `npm test`、`start.cmd doctor`。飞书模块的测试：`python -m unittest discover -s feishu-sdk\tests -t feishu-sdk`；各技能的测试（audit-auto、requirement-auto）：`python -m unittest discover -s skills\<名>\tests -t skills\<名>`。
+`@earendil-works/pi-coding-agent` 和 `@earendil-works/pi-ai` 固定同一版本（现为 1.10.0），升级时两个一起改。任务通过 SDK 的 `createAgentSession` 执行（`prompt` 开始一轮，执行期间的消息用 `steer`，`/new` 用 `abort`），`src/agent/runner.ts` 把会话事件换成本项目的步骤（`src/agent/turn.ts`），卡片由这些步骤生成。升级后看一下 pi 的 CHANGELOG 里 SDK、会话事件和 `openai-codex` 登录有没有变化，再跑 `npm test`、`start.cmd doctor`。飞书模块的测试：`python -m unittest discover -s feishu-sdk\tests -t feishu-sdk`；各技能的测试（audit-auto、requirement-auto）：`python -m unittest discover -s skills\<名>\tests -t skills\<名>`。
 
 数据库（`data/agent.sqlite`）的版本记在 `user_version` 里，现为 3：版本 2 加了任务状态 `STEERING`/`STEERED`，版本 3 去掉了 Codex 生成图片的表（`task_generated_images`）；版本 1、2 的库启动时直接沿用并改记为 3（删掉那张表），其他版本的库会被拒绝，启动时报错并说明是哪个文件。所以升级后不能直接回滚到 Codex 版（它会拒绝这个库）；确需回滚，先停服务，用任意 SQLite 工具执行 `CREATE TABLE task_generated_images (task_id TEXT NOT NULL REFERENCES tasks(id),item_id TEXT NOT NULL,saved_path TEXT,PRIMARY KEY(task_id,item_id)); PRAGMA user_version=2;` 再启动旧版。表结构变化时要同时升版本并写明处理办法。
 

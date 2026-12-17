@@ -146,7 +146,7 @@ const textIn=message=>typeof message.content==='string'?message.content:message.
 test('the agent is ready once its model is known and has a login',async()=>{
   const {runner,home,done}=await fakeRunner();
   try{
-    const codex=new AgentRunner({runtime:()=>runner.models(),provider:'openai-codex',model:'gpt-6.1-sol'});
+    const codex=new AgentRunner({runtime:()=>runner.models(),provider:'openai-codex',model:'gpt-6.3-astra'});
     assert.equal(await codex.probe(),false,'no ChatGPT login yet');assert.match(codex.error,/start\.cmd login/);
     // What `start.cmd login` leaves in auth.json (pi notices the file has changed).
     await fs.writeFile(path.join(home,'auth.json'),JSON.stringify({'openai-codex':{type:'oauth',access:'a',refresh:'r',expires:Date.now()+3600000}}));

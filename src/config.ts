@@ -24,7 +24,7 @@ export const config = {
   // Logs, workspace files and the agent's chats untouched for this long are deleted (see maintenance.ts).
   RETENTION_DAYS:int('RETENTION_DAYS',14,1),
   // The model every turn runs on. The account is the ChatGPT subscription signed in with `start.cmd login` (openai-codex).
-  AGENT_PROVIDER:text('AGENT_PROVIDER','openai-codex'), AGENT_MODEL:text('AGENT_MODEL','gpt-6.1-sol'),
+  AGENT_PROVIDER:text('AGENT_PROVIDER','openai-codex'), AGENT_MODEL:text('AGENT_MODEL','gpt-6.3-astra'),
   AGENT_THINKING:oneOf('AGENT_THINKING',THINKING_LEVELS,'medium'),
   root, database: path.resolve(root,text('DATABASE_PATH','./data/agent.sqlite')),
   data:path.join(root,'data'), user:path.join(root,'data','user'),
@@ -40,8 +40,8 @@ export const config = {
   users:list(text('ALLOWED_USERS')), admins:list(text('ADMIN_USERS')), chats:list(text('ALLOWED_CHATS')), tenants:list(text('ALLOWED_TENANTS')),
   resources:Object.entries(locks).map(([key,pattern])=>({key,regex:new RegExp(pattern,'i')})),
 };
-// pi finds its home through this, whatever the environment says, and makes no network calls of its own (catalog refreshes, version checks, telemetry).
-Object.assign(process.env,{PI_CODING_AGENT_DIR:config.agentHome,PI_OFFLINE:'1',PI_SKIP_VERSION_CHECK:'1',PI_TELEMETRY:'0'});
+// pi finds its home through this, whatever the environment says, and makes no network calls of its own (catalog refreshes, version checks).
+Object.assign(process.env,{PI_CODING_AGENT_DIR:config.agentHome,PI_OFFLINE:'1',PI_SKIP_VERSION_CHECK:'1'});
 export function restrictSecret(file:string){
   if(process.platform!=='win32'||!existsSync(file))return;
   const account=execFileSync('whoami.exe',[],{encoding:'utf8',windowsHide:true,timeout:5000}).trim();
