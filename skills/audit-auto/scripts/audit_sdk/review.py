@@ -106,10 +106,7 @@ def render_review(results: list[FileResult], skipped: list[dict[str, str]]) -> s
     parts = [render_file(r) for r in results]
     if skipped:
         parts.append("没有审的文件：\n" + "\n".join(f"- {s['file']}：{s['reason']}" for s in skipped))
-    report = "\n\n---\n\n".join(parts)
-    if any(r.get("media") == "video" and r["status"] == "reviewed" for r in results):
-        return f"每秒抽取 {FPS} 帧，仅审核画面和可见字幕，未审核声音。\n\n{report}"
-    return report
+    return "\n\n---\n\n".join(parts)
 
 
 def _basename(path: str) -> str:
