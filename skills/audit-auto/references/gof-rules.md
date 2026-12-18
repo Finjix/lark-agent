@@ -1,5 +1,5 @@
 <!--
-GOF (无尽冬日)'s fixed review spec. For a review, this comment is removed and the rest is given to the model (Gemini) as it is.
+GOF (无尽冬日)'s fixed review spec. For automated reviews, apply only visual and visible-text checks, including subtitled dialogue. Audio checks are for human review only.
 Source: 《无尽冬日 广告素材审核标准（2026-10 版）》 https://centurygames.feishu.cn/docx/CSy2dZ3XvoLDmBxolPXcNbtunuc
   It merges: 无尽冬日-广告素材审核规则, 【红线】无尽冬日-星广素材审核规则, 字节素材拒审文档, 巨量引擎游戏行业素材审核规则（2026-01-16 版）.
 Written up 2026-11-02 and translated into English 2026-11-17: the content follows the original, only listed item by item; the original's
@@ -242,7 +242,7 @@ Format: GOFCN编号_产出方_一级标签_迭代标签_自定义名 (GOFCN numb
 
 ## 7. 成片质量 (quality of the finished video: check it yourself before delivery)
 
-- Listen to the whole sound track from start to end.
+- Human audio review only: listen to the whole sound track from start to end.
 - Lip sync matches.
 - Parts A and B have the same frame format, and the start of part B follows on from the end of part A.
 - A commentary's part B is cut at the start of a full sentence, not mid-sentence.

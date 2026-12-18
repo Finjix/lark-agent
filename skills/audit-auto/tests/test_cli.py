@@ -13,7 +13,7 @@ from audit_sdk.prune import prune
 from audit_sdk.rules import dump
 
 from tests import SKILL
-from tests.helpers.fakes import FakeLark, FakeModel
+from tests.helpers.fakes import FakeLark
 from tests.helpers.tmp import temp_dir
 
 SCRIPT = os.path.join(SKILL, "scripts", "audit.py")
@@ -56,40 +56,29 @@ def link_dir(target: str, link: str) -> bool:
 
 
 class CliTest(unittest.TestCase):
-    def test_doctor_checks_specs_gateway_feishu_app_shared_folder_ffmpeg_and_groups_and_says_which_fails(self) -> None:
-        env = {"AGENT_SHARED_DIR": temp_dir("host-"), "AUDIT_AUTO_GEMINI_KEY": "k"}
-        healthy, code = main(["doctor"], Context(env=env, model=FakeModel(lambda _r, _n: {"ok": True}), lark=FakeLark(), ffmpeg=None))
+    def test_doctor_checks_specs_feishu_app_shared_folder_ffmpeg_and_groups(self) -> None:
+        env = {"AGENT_SHARED_DIR": temp_dir("host-")}
+        healthy, code = main(["doctor"], Context(env=env, lark=FakeLark(), ffmpeg="ffmpeg"))
         self.assertEqual(code, 0)
         self.assertEqual([(c["check"], c["ok"]) for c in healthy["checks"]],
-                         [("fixed_specs", True), ("ai_gateway", True), ("feishu_app", True), ("shared_folder", True), ("ffmpeg", True), ("groups", True)])
+                         [("fixed_specs", True), ("feishu_app", True), ("shared_folder", True), ("ffmpeg", True), ("groups", True)])
         self.assertEqual(healthy["checks"][0]["detail"], "GOF: yes, GOT: yes")
         lark = FakeLark()
-        lark.fail_with = Blocked("The Feishu app's credentials are not valid (code 10003): ask the administrator")
-        refusing = FakeModel(lambda _r, _n: Blocked("The AI gateway does not accept the key (HTTP 401): ask the administrator"))
-        sick, code = main(["doctor"], Context(env=env, model=refusing, lark=lark, ffmpeg=None))
+        lark.fail_with = Blocked("Invalid Feishu credentials")
+        sick, code = main(["doctor"], Context(env=env, lark=lark, ffmpeg=None))
         self.assertEqual(code, 2)
         self.assertEqual(sick["status"], "problems")
-        self.assertEqual([(c["check"], c.get("detail")) for c in sick["checks"] if not c["ok"]],
-                         [("ai_gateway", "The AI gateway does not accept the key (HTTP 401): ask the administrator"),
-                          ("feishu_app", "The Feishu app's credentials are not valid (code 10003): ask the administrator")])
-        # Without the key in the environment the gateway check says so, for the administrator.
-        keyless, _ = main(["doctor"], Context(env={"AGENT_SHARED_DIR": env["AGENT_SHARED_DIR"]}, lark=FakeLark(), ffmpeg=None))
-        gateway = next(c for c in keyless["checks"] if c["check"] == "ai_gateway")
-        self.assertFalse(gateway["ok"])
-        self.assertIn("AUDIT_AUTO_GEMINI_KEY", gateway["detail"])
+        self.assertEqual([c["check"] for c in sick["checks"] if not c["ok"]], ["feishu_app", "ffmpeg"])
 
-    def test_info_tells_what_is_configured_never_the_key(self) -> None:
+    def test_info_reports_visual_review_settings_without_credentials(self) -> None:
         shared, user = temp_dir("host-"), temp_dir("user-")
-        result, code = main(["info"], Context(env={"AGENT_SHARED_DIR": shared, "AGENT_USER_DIR": user, "AUDIT_AUTO_GEMINI_KEY": "sk-secret-key"}))
+        result, code = main(["info"], Context(env={"AGENT_SHARED_DIR": shared, "AGENT_USER_DIR": user}))
         self.assertEqual(code, 0)
-        self.assertEqual(result["model"], "gemini-3.8-flash (thinking medium) @ https://lumos.diandian.info/winky/gemini/v1")
+        self.assertEqual((result["fps"], result["audio"]), (4, False))
         self.assertEqual(result["shared"], os.path.join(os.path.abspath(shared), "audit-auto"))
         self.assertEqual(result["user"], os.path.join(os.path.abspath(user), "audit-auto"))
-        self.assertEqual(result["version"], "3.1.0")
+        self.assertEqual(result["version"], "4.0.0")
         self.assertEqual(result["projects"], [{"id": "GOF", "fixed_spec": True, "dynamic_rules": 0}, {"id": "GOT", "fixed_spec": True, "dynamic_rules": 0}])
-        self.assertNotIn("sk-secret-key", json.dumps(result))
-        missing, _ = main(["info"], Context(env={"AGENT_SHARED_DIR": shared}, home=temp_dir("home-")))
-        self.assertEqual((missing["model"], missing["gateway_key"]), (None, False))
 
     def test_the_script_prints_one_line_of_json_and_exits_0_or_2(self) -> None:
         shared = temp_dir("host-")
@@ -97,11 +86,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, listed["status"], listed["rules"]), (0, "ok", {"GOF": 0, "GOT": 0}))
         refused, code, _, _ = run_script(["review", "--file", "a.mp4"], {"AGENT_SHARED_DIR": shared})
         self.assertEqual((code, refused), (2, {"status": "blocked", "reason": "--project is missing (GOF or GOT): ask the user which project the material is for"}))
-        # A review without the gateway key: refused with what to do, before anything is read.
         user = temp_dir("user-")
-        keyless, code, _, _ = run_script(["review", "--project", "GOF", "--file", "input/a.mp4"], {"AGENT_SHARED_DIR": shared, "AGENT_USER_DIR": user})
-        self.assertEqual((code, keyless["status"]), (2, "blocked"))
-        self.assertIn("ask the administrator", keyless["reason"])
+        missing, code, _, _ = run_script(["review", "--project", "GOF", "--file", "input/a.mp4"],
+                                         {"AGENT_SHARED_DIR": shared, "AGENT_USER_DIR": user})
+        self.assertEqual((code, missing["status"]), (2, "failed"))
+        self.assertIn("File not found", missing["markdown"])
 
     def test_the_periodic_job_as_a_host_runs_it_gives_way_to_a_reading_in_progress_with_exit_0(self) -> None:
         host = temp_dir("host-")
@@ -110,8 +99,8 @@ class CliTest(unittest.TestCase):
         # This (living) process holds the lock, as a user's watch would.
         with open(os.path.join(shared, "lock"), "w", encoding="utf-8") as handle:
             handle.write(dump({"pid": os.getpid(), "token": "watch", "at": now_ms()}, pretty=False))
-        env = {"AGENT_SHARED_DIR": host, "FEISHU_APP_ID": "cli_test", "FEISHU_APP_SECRET": "secret", "AUDIT_AUTO_GEMINI_KEY": "k",
-               "AUDIT_AUTO_FEISHU_BASE": "http://127.0.0.1:9", "AUDIT_AUTO_GEMINI_BASE_URL": "http://127.0.0.1:9"}
+        env = {"AGENT_SHARED_DIR": host, "FEISHU_APP_ID": "cli_test", "FEISHU_APP_SECRET": "secret",
+               "AUDIT_AUTO_FEISHU_BASE": "http://127.0.0.1:9"}
         # As jobs.json says: `python scripts/audit.py rules sync` in the skill's folder.
         done = subprocess.run([sys.executable, "scripts/audit.py", "rules", "sync"], cwd=SKILL, env={**clean_env(), **env, "PYTHONIOENCODING": "utf-8"},
                               capture_output=True, timeout=120)

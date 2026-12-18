@@ -22,7 +22,7 @@ def need(condition: object, reason: str) -> None:
 
 
 _BEARER = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
-_KEYED = re.compile(r"((?:x-goog-api-key|api[_-]?key|app_secret|tenant_access_token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+", re.IGNORECASE)
+_KEYED = re.compile(r"((?:api[_-]?key|app_secret|tenant_access_token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+", re.IGNORECASE)
 
 
 def redact(text: str, secrets: Iterable[str] = ()) -> str:

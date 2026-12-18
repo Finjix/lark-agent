@@ -3,11 +3,13 @@ import os
 import threading
 import time
 import unittest
+import subprocess
+from unittest.mock import patch
 from dataclasses import replace
 
 from audit_sdk.config import Turn, skill_root
 from audit_sdk.errors import Blocked
-from audit_sdk.gemini import GatewayDown, GatewayRefused
+from audit_sdk.model import HostModel, JsonRequest, ModelUnavailable
 from audit_sdk.jsutil import now_ms
 from audit_sdk.lark import LarkError, Picture
 from audit_sdk.projects import PROJECTS
@@ -37,6 +39,24 @@ def setup() -> tuple[str, FakeLark, FakeModel, RulesContext]:
 
 def busy_thread(*_args: object) -> list:
     raise LarkError(500, "busy")
+
+
+class HostModelTest(unittest.TestCase):
+    def test_model_reads_utf8_json_or_fenced_json_and_rejects_missing_operations(self) -> None:
+        model = HostModel({"AGENT_MODEL_CLI": "/path with spaces/model.js"})
+        request = JsonRequest("更新", [{"type": "text", "text": "字幕"}])
+        with patch("audit_sdk.model.subprocess.run") as run:
+            for reply in ('{"operations":[]}', '```json\n{"operations":[]}\n```'):
+                run.return_value = subprocess.CompletedProcess([], 0, reply.encode())
+                self.assertEqual(model.json(request), {"operations": []})
+            self.assertEqual(run.call_args.args[0], ["node", "/path with spaces/model.js"])
+            self.assertIn("字幕".encode(), run.call_args.kwargs["input"])
+            run.return_value = subprocess.CompletedProcess([], 0, b"{}")
+            with self.assertRaises(Blocked):
+                model.json(request)
+            run.return_value = subprocess.CompletedProcess([], 1, b"")
+            with self.assertRaises(ModelUnavailable):
+                model.json(request)
 
 
 class SyncTest(unittest.TestCase):
@@ -103,8 +123,8 @@ class SyncTest(unittest.TestCase):
         asked: list[bool] = []
 
         def refuse(request, _n):
-            asked.append(any("inlineData" in p for p in request.parts))
-            return Blocked("The AI gateway refused the request (HTTP 400): invalid argument")
+            asked.append(any(p["type"] == "image" for p in request.parts))
+            return Blocked("The host model refused the request (HTTP 400): invalid argument")
 
         run = replace(ctx, model=FakeModel(refuse))
         first = watch(PROJECTS["GOF"], None, GROUP, run)
@@ -124,10 +144,10 @@ class SyncTest(unittest.TestCase):
         self.assertTrue(listed["here"], "the current chat is marked, so the skill can say \"this group\" without showing ids")
         self.assertEqual(len(listed["skipped"]), 1)
 
-        # A gateway that is down does not count: the chunk is tried again, as it is, however often.
+        # A model that is down does not count: the chunk is tried again, as it is, however often.
         shared2, lark2, _m2, ctx2 = setup()
         lark2.messages.append(message(NOW - DAY, {"text": "「搞钱」不能写"}))
-        down = FakeModel(lambda _r, _n: GatewayDown("The AI gateway is unavailable (HTTP 503): try again later"))
+        down = FakeModel(lambda _r, _n: ModelUnavailable("The host model is unavailable (HTTP 503): try again later"))
         for i in range(4):
             (sync_all(replace(ctx2, model=down)) if i else watch(PROJECTS["GOF"], None, GROUP, replace(ctx2, model=down)))
         g = groups_of(shared2)[0]
@@ -136,23 +156,23 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(g["cursor"], 0)
         self.assertEqual(len(down.calls), 4, "one call a reading: no picture to leave out")
 
-        # Nor does a key the gateway no longer takes: once it is fixed, the chunk is read as if nothing happened.
+        # Nor does a login that expired: once it is fixed, the chunk is read as if nothing happened.
         shared3, lark3, _m3, ctx3 = setup()
         lark3.messages.append(message(NOW - DAY, {"text": "「搞钱」不能写"}))
-        refusing = FakeModel(lambda _r, _n: GatewayRefused("The AI gateway does not accept the key (HTTP 401): ask the administrator"))
+        refusing = FakeModel(lambda _r, _n: ModelUnavailable("The host model needs a login"))
         for i in range(4):
             (sync_all(replace(ctx3, model=refusing)) if i else watch(PROJECTS["GOF"], None, GROUP, replace(ctx3, model=refusing)))
         g = groups_of(shared3)[0]
         self.assertNotIn("stuck", g)
         self.assertNotIn("skipped", g)
-        self.assertEqual(g["lastError"], "The AI gateway does not accept the key (HTTP 401): ask the administrator")
+        self.assertEqual(g["lastError"], "The host model needs a login")
 
     def test_a_skipped_stretch_is_dated_by_its_own_new_messages(self) -> None:
         shared, lark, model, ctx = setup()
         lark.messages.append(message(NOW - 3 * DAY, {"text": "「上头」不能写"}))
         watch(PROJECTS["GOF"], None, GROUP, ctx)
         lark.messages.append(message(NOW + 60_000, {"text": "这张也被拒了"}))
-        model.answer = lambda _r, _n: Blocked("The AI gateway refused the request (HTTP 400): invalid argument")
+        model.answer = lambda _r, _n: Blocked("The host model refused the request (HTTP 400): invalid argument")
         for _ in range(3):
             sync_all(replace(ctx, now=lambda: NOW + 3_600_000))
         self.assertEqual([(s["from"], s["to"]) for s in groups_of(shared)[0]["skipped"]], [("2026-11-02 16:01", "2026-11-02 16:01")])

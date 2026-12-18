@@ -1,10 +1,4 @@
-"""Getting a material file ready to send to Gemini inline (the gateway has no Files API).
-
-Gemini samples a video into frames at the fps it is told and scales every frame down, so a 1080p master carries nothing a 720p copy
-does not: a video over INLINE_MAX (or in a container Gemini does not take) is re-encoded to 720p 24 fps with ffmpeg when the
-computer has it (FFMPEG, or ffmpeg on the PATH). Without ffmpeg a video is sent as it is, up to INLINE_MAX. Duration and orientation are read from the
-MP4/MOV header itself, so they need no ffmpeg either.
-"""
+"""Extract silent, time-ordered video frames and contact sheets for the reviewing agent."""
 
 from __future__ import annotations
 
@@ -12,40 +6,20 @@ import os
 import re
 import struct
 import subprocess
-import tempfile
+import shutil
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Mapping
 
 from .errors import Blocked, need
-from .jsutil import js_round, num, to_fixed
+from .jsutil import js_round, num
 
 
-@dataclass(frozen=True)
-class _Type:
-    kind: str
-    mime: str
-    native: bool
-
-
-#: What Gemini takes (native), and video containers it does not take, which ffmpeg turns into MP4 first.
-TYPES: dict[str, _Type] = {
-    ".mp4": _Type("video", "video/mp4", True), ".m4v": _Type("video", "video/mp4", True),
-    ".mov": _Type("video", "video/mov", True), ".webm": _Type("video", "video/webm", True),
-    ".mpg": _Type("video", "video/mpeg", True), ".mpeg": _Type("video", "video/mpeg", True),
-    ".avi": _Type("video", "video/avi", True), ".wmv": _Type("video", "video/wmv", True),
-    ".flv": _Type("video", "video/x-flv", True), ".3gp": _Type("video", "video/3gpp", True),
-    ".mkv": _Type("video", "video/mp4", False), ".ts": _Type("video", "video/mp4", False),
-    ".png": _Type("image", "image/png", True), ".jpg": _Type("image", "image/jpeg", True),
-    ".jpeg": _Type("image", "image/jpeg", True), ".webp": _Type("image", "image/webp", True),
-    ".heic": _Type("image", "image/heic", True), ".heif": _Type("image", "image/heif", True),
-}
-
+VIDEOS = {".mp4", ".m4v", ".mov", ".webm", ".mpg", ".mpeg", ".avi", ".wmv", ".flv", ".3gp", ".mkv", ".ts"}
+IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif"}
 MB = 1024 * 1024
-#: The most the gateway takes in one inline part (probed 2026-11-17: 256 000 000 bytes passes, one byte more is
-#: refused with "exceeds the maximum allowed inline size of 256000000 bytes"). A bigger video is re-encoded first.
-INLINE_MAX = 256_000_000
-#: The frames a second Gemini is told to look at, whatever the length of the video.
-FPS = 2
+FPS = 4
+FRAMES_PER_SHEET = 8
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -60,7 +34,7 @@ def _ext(name: str) -> str:
 def refusal(name: str) -> str | None:
     """Why a file is not material that can be reviewed, or None when it is."""
     ext = _ext(name)
-    if ext in TYPES:
+    if ext in VIDEOS or ext in IMAGES:
         return None
     if ext == ".gif":
         return "GIF is not supported: convert it to a video (MP4) or an image and send it again"
@@ -68,8 +42,8 @@ def refusal(name: str) -> str | None:
 
 
 def kind_of(name: str) -> str | None:
-    found = TYPES.get(_ext(name))
-    return found.kind if found else None
+    ext = _ext(name)
+    return "video" if ext in VIDEOS else "image" if ext in IMAGES else None
 
 
 # ---- what is in an MP4 / MOV
@@ -211,71 +185,37 @@ def find_ffmpeg(env: Mapping[str, str] | None = None) -> str | None:
     return candidate if done.returncode == 0 else None
 
 
-def compress(ffmpeg: str, source: str, output: str, timeout: float = 10 * 60) -> None:
-    """A 720p 24 fps H.264 copy (the short side at most 720, AAC sound), streamable from its start."""
-    scale = "scale='if(gte(iw,ih),-2,min(720,iw))':'if(gte(iw,ih),min(720,ih),-2)'"
-    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-vf", scale,
-            "-r", "24", "-c:v", "libx264", "-preset", "veryfast", "-crf", "25", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-            "-ac", "2", "-movflags", "+faststart", output]
+def extract_frames(file: str, directory: str, ffmpeg: str | None) -> dict:
+    """Frame 0 is the opening picture. A partly filled last sheet still covers the last sample."""
+    need(os.stat(file).st_size, "The file is empty")
+    need(ffmpeg, "Video review requires ffmpeg on PATH or set FFMPEG to its executable")
+    info = probe(file)
+    layout = "4x2" if orientation(info) == "portrait" else "2x4"
+    width, height = (448, 800) if layout == "4x2" else (800, 448)
+    # Round input timestamps up to the next sample, so at each tick we see the picture already on screen.
+    filters = (f"[0:V:0]setpts=PTS-STARTPTS,fps={FPS}:round=up,split[frame][thumb];"
+               f"[thumb]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+               f"tile={layout}:padding=2[sheet]")
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-an", "-sn", "-dn", "-i", os.path.abspath(file),
+            "-filter_complex", filters]
+    for label, quality in (("frame", "2"), ("sheet", "3")):
+        args.extend(["-map", f"[{label}]", "-an", "-q:v", quality, "-fps_mode", "passthrough", "-start_number", "0", f"{label}-%06d.jpg"])
+    target = Path(directory)
+    target.mkdir(parents=True)
     try:
-        done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout,
-                              creationflags=_NO_WINDOW)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("ffmpeg timed out") from None
-    errors = done.stderr.decode("utf-8", errors="replace")[-2000:].strip()
-    if done.returncode == 0 and os.path.isfile(output) and os.path.getsize(output) > 0:
-        return
-    raise RuntimeError(f"ffmpeg exited with {done.returncode}: {errors.splitlines()[-1] if errors else ''}")
-
-
-# ---- one file, ready to send
-
-@dataclass
-class Prepared:
-    """`file` is what is sent (the original, or the compressed copy in the scratch folder)."""
-    file: str
-    kind: str
-    mime: str
-    bytes: int
-    sent: int
-    compressed: bool
-    duration: float | None = None
-    orientation: str | None = None
-
-
-def _mb(n: int) -> str:
-    return to_fixed(n / MB, 1 if n < 10 * MB else 0)
-
-
-def prepare(file: str, scratch: str, ffmpeg: str | None) -> Prepared:
-    kind = TYPES.get(_ext(file))
-    need(kind, refusal(file) or "Unsupported file")
-    assert kind is not None
-    size_in = os.stat(file).st_size
-    need(size_in > 0, "The file is empty")
-    need(kind.kind == "video", "Images are not sent to Gemini: the agent reviews them itself")
-    original = probe(file)
-    sent, info = file, original
-    if not kind.native or size_in > INLINE_MAX:
-        if ffmpeg:
-            # A folder of its own: two files of the same name may be compressed at the same time.
-            stem = os.path.splitext(os.path.basename(file))[0][:60]
-            output = os.path.join(tempfile.mkdtemp(prefix="c-", dir=scratch), f"{stem}-720p24.mp4")
-            try:
-                compress(ffmpeg, file, output)
-                sent = output
-                copy = probe(output)
-                info = Probe(duration=copy.duration if copy.duration is not None else original.duration, width=copy.width, height=copy.height)
-            except Exception:  # noqa: BLE001 - the original cannot go as it is: too big, or a format Gemini does not take
-                need(kind.native, "This video format has to be converted first, and converting it failed: export it as MP4 and send it again")
-                raise Blocked(f"The video is too large ({_mb(size_in)} MB) and re-encoding it to 720p failed: compress it to under "
-                              f"{_mb(INLINE_MAX)} MB and send it again") from None
-        else:
-            need(kind.native, "This video format (MKV, say) has to be converted to MP4 first")
-    size = size_in if sent == file else os.stat(sent).st_size
-    if size > INLINE_MAX:
-        raise Blocked(f"The video is too large ({_mb(size)} MB): compress it to under {_mb(INLINE_MAX)} MB and send it again")
-    return Prepared(
-        file=sent, kind="video", mime=kind.mime if sent == file else "video/mp4", bytes=size_in, sent=size,
-        duration=info.duration or None, orientation=orientation(original), compressed=sent != file,
-    )
+        done = subprocess.run(args, cwd=target, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              timeout=600, creationflags=_NO_WINDOW)
+        need(done.returncode == 0, "ffmpeg could not extract the video frames. Check the video or export it as MP4")
+        counts = {}
+        for label in ("frame", "sheet"):
+            count = sum(1 for f in target.glob(f"{label}-*.jpg") if f.stat().st_size)
+            need(count > 0, f"ffmpeg produced no {label}s")
+            counts[label] = count
+        need(counts["sheet"] == (counts["frame"] + FRAMES_PER_SHEET - 1) // FRAMES_PER_SHEET, "Incomplete frame sheets")
+        return {"fps": FPS, "directory": str(target), "frame_count": counts["frame"], "sheet_count": counts["sheet"],
+                "layout": layout, "frames_per_sheet": FRAMES_PER_SHEET, "duration": info.duration, "orientation": orientation(info)}
+    except Exception as error:
+        shutil.rmtree(target, ignore_errors=True)
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise Blocked("ffmpeg timed out") from None
+        raise

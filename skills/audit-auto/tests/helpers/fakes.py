@@ -1,4 +1,4 @@
-"""A scripted model and an in-memory Feishu group, for the rules and review tests."""
+"""A scripted model and an in-memory Feishu group, for the rules tests."""
 
 from __future__ import annotations
 
@@ -6,25 +6,23 @@ import itertools
 import json
 from typing import Any, Callable, Iterator
 
-from audit_sdk.gemini import JsonReply, JsonRequest, Usage
+from audit_sdk.model import JsonRequest
 from audit_sdk.lark import FeishuMessage, Picture
 
 
 class FakeModel:
     """A model that answers from a script and remembers what it was asked; an exception as the answer is raised."""
 
-    name = "fake-gemini"
-
     def __init__(self, answer: Callable[[JsonRequest, int], Any]) -> None:
         self.answer = answer
         self.calls: list[JsonRequest] = []
 
-    def json(self, request: JsonRequest) -> JsonReply:
+    def json(self, request: JsonRequest) -> Any:
         self.calls.append(request)
         data = self.answer(request, len(self.calls))
         if isinstance(data, BaseException):
             raise data
-        return JsonReply(data=data, usage=Usage(1, 1, 0), ms=1, attempts=1)
+        return data
 
 
 def text_of(request: JsonRequest) -> str:

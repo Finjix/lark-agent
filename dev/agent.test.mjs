@@ -15,6 +15,7 @@ import {cardJson,cardElements,renderTask} from '../dist/feishu/cards.js';
 import {agentInput,MAX_ATTACHED_IMAGE_BYTES} from '../dist/agent/input.js';
 import {AgentRunner,SessionMissing,SteerRefused} from '../dist/agent/runner.js';
 import {skillEnv,withPath,pythonFolders} from '../dist/agent/environment.js';
+import {complete as completeForSkill} from '../dist/agent/model-cli.js';
 import {agentInstructions} from '../dist/agent/instructions.js';
 import {FEISHU_TOOLS,feishuTools,runFeishu} from '../dist/agent/feishu.js';
 import {BOT_DOWN,InputRejected} from '../dist/types.js';
@@ -109,12 +110,27 @@ test('commands run with the machine\'s Python, UTF-8, the folder skills share an
   assert.equal(none.AGENT_USER_DIR,undefined,'what describes a user is never inherited from the service');assert.equal(none.agent_chat_id,undefined,'whatever its spelling');
   assert.equal(none.AGENT_SHARED_DIR,config.shared);assert.equal(none.KEEP_ME,'yes');assert.equal(none.PYTHONUTF8,'1');
   assert(Object.keys(none).every(k=>!k.startsWith('LARK_AGENT')),'no host-specific names');
+  assert.equal(none.AGENT_MODEL_CLI,path.join(config.root,'dist','agent','model-cli.js'));assert(fsSync.existsSync(none.AGENT_MODEL_CLI));
   assert.equal(none.FEISHU_CLI,config.feishu,'skills are told where the agent\'s Feishu module is');assert(path.isAbsolute(none.FEISHU_CLI)&&fsSync.existsSync(none.FEISHU_CLI));
   assert.equal(none.Path.split(path.delimiter).at(-1),'C:\\Windows','the service\'s PATH is kept');
   assert.deepEqual([pythonFolders('python'),pythonFolders('C:\\Python313\\python.exe')],[[],['C:\\Python313']],'a Python given by full path goes in front of PATH');
   const user=skillEnv({dir:'D:/p/user/张三',openId:'ou_1',chat:'oc_1'},base);
   assert.deepEqual([user.AGENT_USER_DIR,user.AGENT_USER_OPEN_ID,user.AGENT_CHAT_ID,user.AGENT_CHAT_TYPE],['D:/p/user/张三','ou_1','oc_1',undefined],'a value not known is left out');
   assert.deepEqual(withPath({Path:'C:\\x',PATH:'C:\\y',other:'1'},['C:\\py'],'win32'),{Path:'C:\\py;C:\\x',other:'1'},'one spelling of PATH on Windows, the tools in front');
+});
+test('background skill completions share the configured model and never carry chat history or tools',async()=>{
+  const request={system:'summarize',parts:[{type:'text',text:'transcript'},{type:'image',mimeType:'image/png',data:'AA=='}]};
+  const runtime={
+    getModel(provider,id){assert.equal(provider,config.AGENT_PROVIDER);assert.equal(id,config.AGENT_MODEL);return {id};},
+    async completeSimple(model,context,options){
+      assert.equal(model.id,config.AGENT_MODEL);assert.equal(context.tools,undefined);assert.equal(context.systemPrompt,request.system);
+      assert.equal(context.messages.length,1);assert.deepEqual(context.messages[0].content,request.parts);
+      assert.equal(options.reasoning,config.AGENT_THINKING==='off'?undefined:config.AGENT_THINKING);
+      return {stopReason:'stop',content:[{type:'thinking',thinking:'private'},{type:'text',text:'{"operations":[]}'}]};
+    },
+  };
+  assert.equal(await completeForSkill(request,runtime),'{"operations":[]}');
+  await assert.rejects(completeForSkill(request,{...runtime,completeSimple:async()=>({stopReason:'length'})}),/Incomplete/);
 });
 test('the agent works only through the skills, with its Feishu tools as their groundwork, and does no more on the machine than using them takes',()=>{
   const none=agentInstructions([]),some=agentInstructions([{name:'requirement-auto'},{name:'audit-auto'}]);

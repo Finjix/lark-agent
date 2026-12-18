@@ -3,7 +3,8 @@
 Progress goes to stderr while it works; the result is one line of JSON on stdout, and the exit code is 0, or 2 when it was refused
 ({"status":"blocked","reason":…}) or failed.
 
-  review --project GOF|GOT --file <path> [--file <path>]… [--note <text>]   review videos / images (zips are unpacked)
+  review --project GOF|GOT --file <path> [--file <path>]… [--note <text>]   prepare frames and images
+  finish --review <id>                                                       render the agent’s findings
   rules watch --project GOF|GOT [--chat <chat_id>] [--since YYYY-MM-DD]      listen to a review group, reading its history now
   rules unwatch [--chat <chat_id>]                                           stop listening to a group
   rules sync [--here | --chat <chat_id>]                                     read what is new in every group (or one); the periodic job
@@ -28,18 +29,19 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .config import Turn, feishu_app, gateway, reviews_dir, scratch_root, shared_dir, skill_root, skill_version, turn_of, user_dir
+from .config import Turn, feishu_app, reviews_dir, scratch_root, shared_dir, skill_root, skill_version, turn_of, user_dir
 from .errors import Blocked, message_of, need, redact
-from .gemini import GatewayModel, JsonRequest, Model
+from .model import HostModel, Model
 from .jsutil import SHANGHAI, iso_now_name
 from .lark import BotLark, Lark, LarkError, explain_lark
-from .media import find_ffmpeg
+from .media import FPS, find_ffmpeg
 from .projects import PROJECTS, fixed_spec, project_of
 from .prune import DAY, Pruned, prune, prune_tree
-from .review import ReviewContext, review
-from .rules import Busy, RulesContext, load_book, remove_rules, show, status, sync_all, unwatch, watch
+from .review import finish_file, prepare_review, render_review
+from .rules import Busy, RulesContext, load_book, remove_rules, show, status, sync_all, unwatch, watch, write_atomic
 
 Result = dict[str, Any]
 #: Context.ffmpeg when the caller says nothing: look for one.
@@ -99,10 +101,6 @@ def _parse(args: list[str], options: dict[str, tuple[str, bool]]) -> dict[str, A
     return values
 
 
-def _model_of(ctx: Context) -> Model:
-    return ctx.model if ctx.model is not None else GatewayModel(gateway(ctx.env))
-
-
 def _lark_of(ctx: Context) -> Lark:
     return ctx.lark if ctx.lark is not None else BotLark(feishu_app(ctx.env))
 
@@ -127,7 +125,8 @@ def _shared(ctx: Context) -> str:
 
 
 def _rules_context(ctx: Context) -> RulesContext:
-    return RulesContext(lark=_lark_of(ctx), model=_model_of(ctx), root=skill_root(ctx.env), shared=_shared(ctx), log=_log_of(ctx), now=ctx.now)
+    return RulesContext(lark=_lark_of(ctx), model=ctx.model or HostModel(ctx.env),
+                        root=skill_root(ctx.env), shared=_shared(ctx), log=_log_of(ctx), now=ctx.now)
 
 
 def _turn(ctx: Context, values: dict[str, Any]) -> Turn:
@@ -153,25 +152,15 @@ def _since_of(value: Any) -> int | None:
     return int(at.timestamp() * 1000)
 
 
-def _keep_result(directory: str, name: str, payload: Result, markdown: str) -> str | None:
-    """Keeps a review's result for follow-up questions (never in the working directory); the newest KEPT_REVIEWS stay."""
-    try:
-        os.makedirs(directory, exist_ok=True)
-        with open(os.path.join(directory, f"{name}.json"), "w", encoding="utf-8", newline="") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
-        with open(os.path.join(directory, f"{name}.md"), "w", encoding="utf-8", newline="") as handle:
-            handle.write(markdown)
-        kept = sorted(f[:-5] for f in os.listdir(directory) if f.endswith(".json"))
-        for old in kept[:max(0, len(kept) - KEPT_REVIEWS)]:
-            for ext in (".json", ".md"):
-                try:
-                    os.remove(os.path.join(directory, old + ext))
-                except OSError:
-                    pass
-            shutil.rmtree(os.path.join(directory, f"{old}-images"), ignore_errors=True)
-        return os.path.join(directory, f"{name}.md")
-    except OSError:
-        return None
+def _trim_reviews(directory: Path) -> None:
+    kept = sorted(directory.glob("*.json"))
+    for old in kept[:-KEPT_REVIEWS]:
+        for file in (old, old.with_suffix(".md")):
+            try:
+                file.unlink()
+            except OSError:
+                pass
+        shutil.rmtree(directory / f"{old.stem}-images", ignore_errors=True)
 
 
 def _scratch_folder(ctx: Context) -> str:
@@ -188,46 +177,38 @@ def _review_command(args: list[str], ctx: Context) -> Result:
     project = project_of(values["project"])
     files: list[str] = values.get("file") or []
     need(files, "--file is missing: the videos or images to review")
-    root = skill_root(ctx.env)
-    reviews = reviews_dir(ctx.env, ctx.home)
+    reviews = Path(reviews_dir(ctx.env, ctx.home))
     name = f"{iso_now_name()}-{os.getpid()}"
     scratch = _scratch_folder(ctx)
     try:
-        note = values.get("note")
-        outcome = review(project, [os.path.abspath(f) for f in files], note.strip() if isinstance(note, str) and note.strip() else None,
-                         ReviewContext(model=_model_of(ctx), root=root, shared=_shared(ctx), scratch=scratch, ffmpeg=_ffmpeg(ctx),
-                                       log=_log_of(ctx), images_dir=os.path.join(reviews, f"{name}-images")))
-        details: Result = {"project": project.id, "rules": outcome.rules, "files": outcome.results, "skipped": outcome.skipped,
-                           "images": outcome.images}
-        kept = _keep_result(reviews, name, details, outcome.markdown)
-        reviewed = sum(1 for r in outcome.results if r["status"] == "reviewed")
-        listed = []
-        for r in outcome.results:
-            item: Result = {"name": r["name"], "status": r["status"]}
-            if r.get("reason"):
-                item["reason"] = r["reason"]
-            if r.get("verdict"):
-                item["verdict"] = r["verdict"]
-            if r.get("findings"):
-                item["issues"] = len(r["findings"]["issues"])
-            listed.append(item)
-        # A host may shorten a long output by leaving out its middle: what is needed to find the whole result goes first, the
-        # Markdown last.
-        result: Result = {"status": "done" if reviewed or outcome.images else "failed"}
-        if kept:
-            result["result_file"] = kept
-        result.update({"project": project.id, "rules": outcome.rules, "files": listed})
-        if outcome.skipped:
-            result["skipped"] = outcome.skipped
-        if outcome.images:
-            # Not reviewed here: the agent looks at each one itself, against the specs named below.
-            result["images"] = outcome.images
-            result["spec"] = {"fixed": fixed_spec(root, project).file, "dynamic": f"audit rules show --project {project.id}"}
-        result["markdown"] = outcome.markdown
-        return result
+        details = prepare_review(project, [os.path.abspath(f) for f in files], skill_root(ctx.env), _shared(ctx), scratch,
+                                 reviews / f"{name}-images", _ffmpeg(ctx), _log_of(ctx))
     finally:
-        # A file still held open (Windows) is left to the sweep: the review itself is done.
         shutil.rmtree(scratch, ignore_errors=True)
+    if not any(row["status"] == "ready" for row in details["files"]):
+        return {"status": "failed", "markdown": render_review(details["files"], details["skipped"])}
+    manifest = reviews / f"{name}.json"
+    result = {"status": "ready", "review": name, "manifest": str(manifest), **details, "note": values.get("note")}
+    write_atomic(str(manifest), json.dumps(result, ensure_ascii=False, indent=2))
+    _trim_reviews(reviews)
+    return result
+
+
+def _finish_command(args: list[str], ctx: Context) -> Result:
+    name = _parse(args, {"review": ("string", False)}).get("review", "")
+    need(re.fullmatch(r"[0-9TZ-]+", name), "--review needs the id returned by review")
+    manifest = Path(reviews_dir(ctx.env, ctx.home), f"{name}.json")
+    need(manifest.is_file(), "Review not found or expired")
+    details = json.loads(manifest.read_text(encoding="utf-8"))
+    need(details.get("review") == name, "Invalid review")
+    for row in details["files"]:
+        finish_file(row)
+    markdown = render_review(details["files"], details["skipped"])
+    status = "done" if any(row["status"] == "reviewed" for row in details["files"]) else "failed"
+    result = {"status": status, "result_file": str(manifest.with_suffix(".md"))}
+    write_atomic(result["result_file"], markdown)
+    write_atomic(str(manifest), json.dumps({**details, **result}, ensure_ascii=False, indent=2))
+    return {**result, "markdown": markdown}
 
 
 def _rules_command(action: str | None, args: list[str], ctx: Context) -> Result:
@@ -266,17 +247,9 @@ def _rules_command(action: str | None, args: list[str], ctx: Context) -> Result:
 
 def _info(ctx: Context) -> Result:
     root, shared = skill_root(ctx.env), _shared(ctx)
-    model: str | None = None
-    key = False
-    try:
-        g = gateway(ctx.env)
-        model = f"{g.model} (thinking {g.thinking_level.lower()}) @ {g.base_url}/{g.api_version}"
-        key = True
-    except Blocked:
-        pass  # reported by doctor
     return {
-        "status": "ok", "skill": "audit-auto", "version": skill_version(root), "python": platform.python_version(), "model": model,
-        "gateway_key": key, "shared": shared, "user": user_dir(ctx.env, ctx.home),
+        "status": "ok", "skill": "audit-auto", "version": skill_version(root), "python": platform.python_version(), "fps": FPS,
+        "audio": False, "shared": shared, "user": user_dir(ctx.env, ctx.home),
         "projects": [{"id": p.id, "fixed_spec": not fixed_spec(root, p).placeholder, "dynamic_rules": len(load_book(shared, p.id)["rules"])}
                      for p in PROJECTS.values()],
     }
@@ -297,12 +270,6 @@ def _doctor(ctx: Context) -> Result:
         root = skill_root(ctx.env)
         return ", ".join(f"{p.id}: {'placeholder (dynamic spec only)' if fixed_spec(root, p).placeholder else 'yes'}" for p in PROJECTS.values())
 
-    def ai_gateway() -> str:
-        model = _model_of(ctx)
-        reply = model.json(JsonRequest(system='Answer with this JSON: {"ok": true}', parts=[{"text": "ping"}], max_output_tokens=2048))
-        need(isinstance(reply.data, dict) and reply.data.get("ok") is True, "The AI gateway answered, but not as asked")
-        return f"{model.name}, {reply.ms} ms"
-
     def feishu() -> str:
         lark = _lark_of(ctx)
         lark.verify()
@@ -315,8 +282,8 @@ def _doctor(ctx: Context) -> Result:
         return shared
 
     def ffmpeg() -> str:
-        return ("found (videos over 256 MB are re-encoded to 720p 24 fps first)" if _ffmpeg(ctx)
-                else "not found (videos are sent as they are, at most 256 MB)")
+        need(_ffmpeg(ctx), "Video review requires ffmpeg on PATH or set FFMPEG to its executable")
+        return f"{FPS} fps, visual review only"
 
     def groups() -> str:
         listed = status(_shared(ctx), Turn())["groups"]
@@ -325,7 +292,6 @@ def _doctor(ctx: Context) -> Result:
         return f"listening to {len(listed)} group(s)"
 
     check("fixed_specs", fixed_specs)
-    check("ai_gateway", ai_gateway)
     check("feishu_app", feishu)
     check("shared_folder", shared_folder)
     check("ffmpeg", ffmpeg)
@@ -337,12 +303,14 @@ def _run(args: list[str], ctx: Context) -> Result:
     command, rest = (args[0], args[1:]) if args else (None, [])
     if command == "review":
         return _review_command(rest, ctx)
+    if command == "finish":
+        return _finish_command(rest, ctx)
     if command == "rules":
         return _rules_command(rest[0] if rest else None, rest[1:], ctx)
     if command in ("prune", "info", "doctor"):
         _parse(rest, {})
         return prune(ctx.env, ctx.home) if command == "prune" else _info(ctx) if command == "info" else _doctor(ctx)
-    raise Blocked("Usage: review | rules <watch|unwatch|sync|status|show|remove> | prune | doctor | info")
+    raise Blocked("Usage: review | finish | rules <watch|unwatch|sync|status|show|remove> | prune | doctor | info")
 
 
 def main(args: list[str], ctx: Context | None = None) -> tuple[Result, int]:

@@ -1,9 +1,11 @@
 import os
 import subprocess
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from audit_sdk.errors import Blocked
-from audit_sdk.media import FPS, INLINE_MAX, Probe, find_ffmpeg, kind_of, prepare, probe, refusal
+from audit_sdk.media import FPS, Probe, extract_frames, find_ffmpeg, kind_of, probe, refusal
 
 from tests.helpers.mp4 import make_mp4
 from tests.helpers.tmp import temp_dir
@@ -14,11 +16,6 @@ def file(name: str, data: bytes | str) -> str:
     with open(at, "wb") as handle:
         handle.write(data.encode("utf-8") if isinstance(data, str) else data)
     return at
-
-
-def truncate(path: str, size: int) -> None:
-    with open(path, "r+b") as handle:
-        handle.truncate(size)
 
 
 FFMPEG = find_ffmpeg()
@@ -35,8 +32,8 @@ class MediaTest(unittest.TestCase):
         whole = probe(file("f.mp4", make_mp4(11, 1080, 1920)))
         self.assertIsInstance(whole.duration, int, "a whole number of seconds is written as 11, not 11.0")
 
-    def test_every_video_is_looked_at_two_frames_a_second(self) -> None:
-        self.assertEqual(FPS, 2)
+    def test_every_video_is_looked_at_four_frames_a_second(self) -> None:
+        self.assertEqual(FPS, 4)
 
     def test_only_videos_and_images_are_material_gifs_and_other_files_are_refused_with_the_reason(self) -> None:
         self.assertIsNone(refusal("GOFCN1_竖版.MP4"))
@@ -47,43 +44,36 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(kind_of("a.webp"), "image")
         self.assertIsNone(kind_of("a.txt"))
 
-    def test_without_ffmpeg_a_video_goes_as_it_is_an_mkv_is_refused_and_one_over_the_inline_limit_too(self) -> None:
-        scratch = temp_dir("scratch-")
-        small = prepare(file("竖版.mp4", make_mp4(30, 1080, 1920)), scratch, None)
-        self.assertEqual((small.compressed, small.orientation, small.mime), (False, "portrait", "video/mp4"))
-        self.assertEqual(prepare(file("横版.mov", make_mp4(90, 1920, 1080)), scratch, None).mime, "video/mov")
-        with self.assertRaisesRegex(Blocked, "converted to MP4"):
-            prepare(file("a.mkv", "x"), scratch, None)
-        big = file("big.mp4", "")
-        truncate(big, INLINE_MAX + 1)
-        with self.assertRaisesRegex(Blocked, r"too large \(244 MB\)"):
-            prepare(big, scratch, None)
+    def test_no_ffmpeg_empty_or_corrupt_video_gives_no_fallback(self) -> None:
+        path = Path(temp_dir("scratch-")) / "frames"
+        with self.assertRaisesRegex(Blocked, "ffmpeg"):
+            extract_frames(file("a.mkv", "x"), str(path), None)
         with self.assertRaisesRegex(Blocked, "empty"):
-            prepare(file("empty.mp4", ""), scratch, None)
+            extract_frames(file("empty.mp4", ""), str(path), None)
+        with patch("audit_sdk.media.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            with self.assertRaisesRegex(Blocked, "could not extract"):
+                extract_frames(file("bad.mp4", "x"), str(path), "ffmpeg")
+        args = run.call_args.args[0]
+        self.assertIn("-an", args[:args.index("-i")])
+        self.assertIn("[0:V:0]", args[args.index("-filter_complex") + 1])
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "-map"], ["[frame]", "[sheet]"])
+        self.assertFalse(path.exists())
 
     @unittest.skipUnless(FFMPEG, "no ffmpeg on this computer")
-    def test_a_big_video_is_compressed_to_720p_24fps_with_ffmpeg_when_the_computer_has_it(self) -> None:
-        assert FFMPEG
-        scratch = temp_dir("scratch-")
-        source = os.path.join(temp_dir("media-"), "竖版原片.mp4")
-        subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=1080x1920:rate=30", "-f", "lavfi",
-                        "-i", "sine=frequency=440", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
-                        "-movflags", "+faststart", source], check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        # Padded past the inline limit, above which a video is compressed (the demuxer stops at the end of the movie).
-        truncate(source, INLINE_MAX + 1024)
-        done = prepare(source, scratch, FFMPEG)
-        self.assertTrue(done.compressed)
-        self.assertTrue(done.file.startswith(scratch), "the copy is in the scratch folder, never next to the original")
-        self.assertEqual((done.mime, done.orientation), ("video/mp4", "portrait"))
-        self.assertLess(done.sent, 2 * 1024 * 1024)
-        shown = probe(done.file)
-        self.assertEqual((shown.width, shown.height), (720, 1280))
+    def test_real_clip_with_audio_including_partial_last_sheet_and_subquarter_clip(self) -> None:
+        root = Path(temp_dir("video-"))
+        for length, frames, sheets in [("2", 8, 1), ("2.1", 9, 2), ("0.05", 1, 1)]:
+            source = root / f"竖版 {length}.mp4"
+            subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc=size=180x320:rate=24", "-f", "lavfi",
+                            "-i", "sine=frequency=440", "-t", length, "-c:v", "mpeg4", "-c:a", "aac", str(source)], check=True)
+            target = root / length
+            result = extract_frames(str(source), str(target), FFMPEG)
+            self.assertEqual((result["orientation"], result["layout"], result["fps"]), ("portrait", "4x2", 4))
+            self.assertEqual((result["frame_count"], result["sheet_count"]), (frames, sheets))
+            self.assertEqual(sorted(p.name for p in target.iterdir()),
+                             [f"frame-{n:06d}.jpg" for n in range(frames)] + [f"sheet-{n:06d}.jpg" for n in range(sheets)])
+            self.assertTrue(all(p.read_bytes().startswith(b"\xff\xd8") for p in target.iterdir()))
 
-    def test_when_compressing_a_video_over_the_limit_fails_it_is_refused(self) -> None:
-        big = file("big.mp4", make_mp4(20, 1080, 1920, moov_first=True))
-        truncate(big, INLINE_MAX + 1024)
-        with self.assertRaisesRegex(Blocked, "re-encoding it to 720p failed"):
-            prepare(big, temp_dir("scratch-"), os.path.join(temp_dir("bin-"), "no-such-ffmpeg.exe"))
 
 if __name__ == "__main__":
     unittest.main()

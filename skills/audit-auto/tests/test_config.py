@@ -1,7 +1,7 @@
 import os
 import unittest
 
-from audit_sdk.config import (Turn, feishu_app, gateway, gateway_key, retention_days, reviews_dir, scratch_root, shared_dir, skill_root, turn_of,
+from audit_sdk.config import (Turn, feishu_app, retention_days, reviews_dir, scratch_root, shared_dir, skill_root, turn_of,
                               user_dir)
 from audit_sdk.errors import Blocked
 from audit_sdk.projects import PROJECTS, fixed_spec, project_of
@@ -9,24 +9,6 @@ from audit_sdk.rules import CATEGORIES
 
 
 class ConfigTest(unittest.TestCase):
-    def test_the_gateway_key_comes_from_the_environment_only(self) -> None:
-        self.assertEqual(gateway_key({"AUDIT_AUTO_GEMINI_KEY": " sk-gateway-é "}), "sk-gateway-é")
-        # No key: the user is told to ask the administrator.
-        with self.assertRaisesRegex(Blocked, "AUDIT_AUTO_GEMINI_KEY is not set.*administrator"):
-            gateway_key({"CODEX_HOME": "D:/somewhere/.codex"})
-        with self.assertRaisesRegex(Blocked, "administrator"):
-            gateway_key({"AUDIT_AUTO_GEMINI_KEY": "  "})
-
-    def test_the_gateway_defaults_to_gemini_flash_thinking_at_medium_overrides_are_checked(self) -> None:
-        g = gateway({"AUDIT_AUTO_GEMINI_KEY": "k"})
-        self.assertEqual((g.base_url, g.api_version, g.model, g.thinking_level, g.key),
-                         ("https://lumos.diandian.info/winky/gemini", "v1", "gemini-3.8-flash", "MEDIUM", "k"))
-        custom = gateway({"AUDIT_AUTO_GEMINI_KEY": "k", "AUDIT_AUTO_GEMINI_MODEL": "gemini-x", "AUDIT_AUTO_GEMINI_THINKING": "high",
-                          "AUDIT_AUTO_GEMINI_BASE_URL": "http://127.0.0.1:9/g/"})
-        self.assertEqual((custom.model, custom.thinking_level, custom.base_url), ("gemini-x", "HIGH", "http://127.0.0.1:9/g"))
-        with self.assertRaisesRegex(Blocked, "must be minimal, low, medium or high"):
-            gateway({"AUDIT_AUTO_GEMINI_KEY": "k", "AUDIT_AUTO_GEMINI_THINKING": "max"})
-
     def test_folders_and_the_turn_come_from_the_host_with_defaults_under_agent_skills(self) -> None:
         self.assertEqual(shared_dir({"AGENT_SHARED_DIR": r"D:\agent\shared"}), os.path.join(os.path.abspath(r"D:\agent\shared"), "audit-auto"))
         self.assertEqual(shared_dir({}, r"C:\home"), os.path.join(r"C:\home", ".agent-skills", "shared", "audit-auto"))

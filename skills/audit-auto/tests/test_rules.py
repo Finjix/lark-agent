@@ -115,7 +115,7 @@ class RulesTest(unittest.TestCase):
         transcript = text_of(call)
         self.assertIn("#1 [2026-10-30 16:00] 王审核: 这条被巨量拒了，理由是「上头」算防沉迷\n#2 [2026-10-30 16:01] 李剪辑: 以后「上头」都别写了\n#3 [2026-10-31 16:00] 王审核:  [picture #3-1]", transcript)
         self.assertNotRegex(transcript, "很久以前|审片结果", "older than the start, and the bot's own message, are not read")
-        self.assertEqual(call.parts[-1]["inlineData"]["mimeType"], "image/png", "the picture goes with the transcript")
+        self.assertEqual(call.parts[-1]["mimeType"], "image/png", "the picture goes with the transcript")
         self.assertIn("Today is 2026-11-02", call.system)
         self.assertIn("# Fixed spec\n# GOF (无尽冬日) ad material review spec", call.system)
         self.assertRegex(call.system, r"# Dynamic spec now\nEach rule .*\n\(empty\)")
@@ -146,7 +146,7 @@ class RulesTest(unittest.TestCase):
                                           "#3 [2026-10-31 16:00] 王审核 (earlier): [picture]\n"
                                           "#4 [2026-11-02 16:01] 王审核 (reply to #1): 更正"), second)
         self.assertNotIn("审片结果", second)
-        self.assertFalse(any("inlineData" in p for p in model.calls[1].parts), "no pictures from before")
+        self.assertFalse(any(p["type"] == "image" for p in model.calls[1].parts), "no pictures from before")
         # The rules come with the words they rest on.
         self.assertIn("- D1 [字幕和口播] 「上头」算防沉迷，字幕口播都不能写 Fix: 换个说法 (2026-11-02; based on: 王审核「这条被巨量拒了，理由是「上头」算防沉迷」; 李剪辑「以后「上头」都别写了」)",
                       model.calls[1].system)
@@ -263,7 +263,7 @@ class RulesTest(unittest.TestCase):
         # 70 messages of 2000 characters (as long as one gets): 19 to a model call.
         for i in range(70):
             lark.messages.append(message(NOW - DAY + i * 60_000, {"text": f"第 {i} 条：{'很长的讨论' * 400}"}))
-        failure = Blocked("The AI gateway is unavailable (HTTP 503): try again later")
+        failure = Blocked("The host model is unavailable (HTTP 503): try again later")
         model = FakeModel(lambda _r, n: failure if n == 2 else {"operations": []})
         ctx = ctx_of(lark, model, shared, now=lambda: NOW, max_chunks=2)
         first = watch(PROJECTS["GOF"], None, GROUP, ctx)

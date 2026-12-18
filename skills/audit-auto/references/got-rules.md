@@ -1,5 +1,5 @@
 <!--
-GOT's fixed review spec. For a review, this comment is removed and the rest is given to the model (Gemini) as it is.
+GOT's fixed review spec. For automated reviews, apply only visual and visible-text checks, including subtitled dialogue. Audio checks are for human review only.
 Source: 《GOT 广告素材审核规则（初版 V0.3）》 https://centurygames.feishu.cn/docx/Kqhydk1dIopY8KxXOX7cOAeJn3g (2026-11-04, a first draft for the team to review)
 Written up 2026-11-04 and translated into English 2026-11-17: the content follows the original, only listed item by item ("Required" is
 the original's pass requirement, "要改" (to fix) the cases it says need changing); quoted Chinese terms and examples are kept verbatim.
@@ -101,7 +101,7 @@ First let viewers understand the current goal, the pressure and the action that 
 - Required: it is visible whether the troops are advancing continuously, in groups with gaps, scattering naturally, in neat ranks or piling up in a collision; changes of state serve attack coverage, crisis and the sense of passages.
 - 要改: an unintended break in the flow weakening the pressure; neatness destroying the randomness of an explosion; killing in rows wanted, but the actions and layout cannot support row-wide feedback.
 
-How to check: watch it once on mute and be able to say 「压力来自哪里—做了什么—局势怎样变化」 (where the pressure comes from, what was done, how the situation changes); then watch with sound and check that the mood reinforces the same process.
+How to check: watch it once on mute and be able to say 「压力来自哪里—做了什么—局势怎样变化」 (where the pressure comes from, what was done, how the situation changes); for human audio review only, then watch with sound and check that the mood reinforces the same process.
 
 ## 4. 地编、模型与材质 (level design, models and materials)
 

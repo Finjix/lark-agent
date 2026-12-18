@@ -9,7 +9,7 @@ pi 的登录、对话等一切状态都放在项目自己的 `data/pi/` 里。�
 需要 Node.js ≥ 22.19.0、Python ≥ 3.11（`python` 在 PATH 上，或用环境变量 `PYTHON` 指定）和 Git for Windows（pi 用其中的 Git Bash 执行命令）。pi 和飞书官方 SDK 由 `npm ci` 按 lockfile 装进项目；数据库用 Node 内置 `node:sqlite`；技能用的 Python 包直接装进这个系统 Python。
 
 1. 飞书后台配置应用，见 [docs/feishu.md](docs/feishu.md)。
-2. `.env.example` 复制为 `.env`，填凭证和访问范围；audit-auto 审片用的内部 AI 网关 key 填 `AUDIT_AUTO_GEMINI_KEY`。
+2. `.env.example` 复制为 `.env`，填凭证和访问范围。视频审片需要 FFmpeg，放在 PATH 上或设置 `FFMPEG` 为可执行文件的完整路径。
 3. `start.cmd login`：用 ChatGPT 订阅（Plus/Pro）登录，在本机浏览器里完成；本机没人操作浏览器时用 `start.cmd login device`，按提示在任意设备上打开链接、输入代码。登录存在 `data/pi/auth.json`，令牌由 pi 自动续期，所有飞书用户共用这一个账号。`start.cmd logout` 退出。
 4. 先用 `start.cmd doctor` 自检。飞书机器人接口检查失败时，自检会显示错误并返回非零退出码。用 `start.cmd` 启动服务（首次自动 `npm ci`，每次先编译，再安装技能的 Python 依赖）。控制台显示“启动成功”即可用（控制台的内容见“运维”）。服务运行中执行 `start.cmd login` 也行，不用重启：智能体没就绪时服务每 10 秒检查一次，登录后 10 秒内生效。
 
@@ -96,11 +96,11 @@ data/user/
 
 | 技能 | 做什么 | 数据 |
 |---|---|---|
-| `audit-auto` | AI 审片：按 GOF / GOT 的固定规范和审核群整理出的动态规范，用 Gemini（内部 AI 网关）审广告视频 | `data/user/<名>/audit-auto/`、`data/shared/audit-auto/` |
+| `audit-auto` | AI 审片：按 GOF / GOT 的固定规范和审核群整理出的动态规范，由主智能体审图片和视频。FFmpeg 本地每秒抽 4 帧，只审画面、可见台词字幕和其他文字，不审音轨 | `data/user/<名>/audit-auto/`、`data/shared/audit-auto/` |
 | `requirement-auto` | GOFCN 素材需求：发布需求（进度表、CLS 草稿、截图）、上传素材到 CLS 创意列表；飞书经由智能体的飞书模块（`FEISHU_CLI`），见“飞书” | `data/user/<名>/requirement-auto/` |
 
-- **与本服务解耦**：技能只认一组中性的、全部可选的环境变量（下一条），不知道 lark-agent 的存在。拷到别的 agent harness（如 Claude Code 的 `~/.claude/skills/`）里也能用：没有这些变量时，用户数据放在 `~/.agent-skills/user/<技能名>/`，共用数据放在 `~/.agent-skills/shared/<技能名>/`；requirement-auto 要用飞书，还得把 `FEISHU_CLI` 指向一份 `feishu-sdk/feishu.py`，登录用它的 `login qr` → 用户扫码 → `login finish`；audit-auto 监听审核群时用 `--chat <chat_id>` 指定群，规范的定期更新自己安排（`audit rules sync`）。
-- **技能脚本的环境**：智能体执行的每条命令都带着：系统的 Python（`python` 就是 PATH 上的那个；用 `PYTHON` 指定完整路径时，它所在的目录排在 PATH 最前；`PYTHONUTF8=1`）、`AGENT_USER_DIR`（`data/user/<名>`，不是其中的 `workspace`）、`AGENT_USER_OPEN_ID`、`AGENT_CHAT_ID`（这一轮的消息来自哪个会话，私聊或群的 chat_id）、`AGENT_CHAT_TYPE`（`p2p` 或 `group`，取自飞书的消息事件）、`AGENT_SHARED_DIR`（`data/shared/`）、`FEISHU_CLI`（飞书模块，见“飞书”）、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`，以及服务自己的环境（`.env` 里的设置，如 `AUDIT_AUTO_GEMINI_KEY`）。工作目录是用户的 `workspace/`。
+- **与本服务解耦**：技能只认一组中性的、全部可选的环境变量（下一条），不知道 lark-agent 的存在。拷到别的 agent harness（如 Claude Code 的 `~/.claude/skills/`）里也能用：没有这些变量时，用户数据放在 `~/.agent-skills/user/<技能名>/`，共用数据放在 `~/.agent-skills/shared/<技能名>/`；requirement-auto 要用飞书，还得把 `FEISHU_CLI` 指向一份 `feishu-sdk/feishu.py`，登录用它的 `login qr` → 用户扫码 → `login finish`；audit-auto 监听审核群时用 `--chat <chat_id>` 指定群，规范的定期更新自己安排（`audit rules sync`，需配套的 Node.js 模型入口 `AGENT_MODEL_CLI`）。
+- **技能脚本的环境**：智能体执行的每条命令都带着：系统的 Python（`python` 就是 PATH 上的那个；用 `PYTHON` 指定完整路径时，它所在的目录排在 PATH 最前；`PYTHONUTF8=1`）、`AGENT_USER_DIR`（`data/user/<名>`，不是其中的 `workspace`）、`AGENT_USER_OPEN_ID`、`AGENT_CHAT_ID`（这一轮的消息来自哪个会话，私聊或群的 chat_id）、`AGENT_CHAT_TYPE`（`p2p` 或 `group`，取自飞书的消息事件）、`AGENT_SHARED_DIR`（`data/shared/`）、`FEISHU_CLI`（飞书模块，见“飞书”）、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`，以及服务自己的环境（`.env` 里的设置，如 `FFMPEG`）。`AGENT_MODEL_CLI` 指向编译后的 `dist/agent/model-cli.js`，供审核群规范同步复用主智能体模型和登录，不带会话或工具。工作目录是用户的 `workspace/`。
 - **Python 环境**：用系统的 Python（`PYTHON` 指定的，或 PATH 上的 `python`，3.11 及以上），不建虚拟环境。`start.cmd`（和 `start.cmd setup`）在飞书模块或某个技能的 `requirements.txt` 有变化、或换了一个 Python 时，把它们 `pip install` 进这个 Python（site-packages 不可写时 pip 自动装到用户目录）；没变化时什么都不做。安装记录在 `data/lark-agent-requirements.sha256`。
 - **数据**：技能自己的数据放在 `data/user/<名>/<技能名>/`（例如用户的登录信息和中间文件），不在 `workspace/` 里，所以不会被当成交付文件发给用户，也只由技能自己清理（见“自动清理”）。不属于哪个用户的放在 `data/shared/<技能名>/`，不清理、不发送。用户之间的隔离只是约定：智能体的命令没有限制，同一个 Windows 账号，被提示词注入的模型能读到别人的目录。
 - **自我清理（`prune`）**：技能可以在 `SKILL.md` 开头的 `metadata` 里写 `prune: "scripts/<脚本>.py prune"`（技能目录里的 Python 脚本和参数）。自动清理时，服务对每个有 `<技能名>/` 文件夹、当时没有任务的用户目录运行一次（工作目录是技能目录，环境是这个用户的，没有会话），命令输出一行 `{"status":"ok","files":n,"bytes":n}`；每次最多 30 分钟，超时或服务停止时连同它启动的进程一起结束。删什么由技能自己决定，服务不知道技能文件夹里有什么。飞书模块也这样清理自己的 `feishu/`（`feishu.py prune`：保存中断留下的临时文件和隐藏浏览器的缓存）。两个技能都有：audit-auto 清 `tmp/` 和留存的审核结果 `reviews/`，requirement-auto 清过期的批次和临时文件（见下表）。`start.cmd doctor` 的 `skills` 标出声明了 `prune` 的技能。

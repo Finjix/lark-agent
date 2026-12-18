@@ -1,4 +1,4 @@
-"""A local HTTP server that answers from a script, standing in for the AI gateway and for Feishu's open API: no real network."""
+"""A local HTTP server that answers from a script, standing in for Feishu's open API: no real network."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class Reply:
     status: int = 200
     body: bytes = b""
     content_type: str = "application/json"
-    #: Seconds to wait before answering (a gateway that is silent), or close the connection without an answer.
+    #: Seconds to wait before answering (a server that is silent), or close the connection without an answer.
     delay: float = 0
     drop: bool = False
 

@@ -10,7 +10,7 @@ While a group is listened to, the skill keeps `jobs.json` in its shared folder (
 python scripts/audit.py rules sync
 ```
 
-A host that runs `jobs.json` files does the periodic sync with `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `AUDIT_AUTO_GEMINI_KEY` and `AGENT_SHARED_DIR` set, and no user or chat. In any other harness, run `audit rules sync` when asked, or schedule it yourself (cron, Task Scheduler) with the same environment.
+A host that runs `jobs.json` files does the periodic sync with `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `AGENT_MODEL_CLI` and `AGENT_SHARED_DIR` set, and no user or chat. In any other harness, run `audit rules sync` when asked, or schedule it yourself (cron, Task Scheduler) with the same environment. The host passes the path to its compiled Node.js model CLI. It uses the agent’s configured model and login without a chat session or tools. Only group transcripts and their attached pictures go through this CLI.
 
 - It reads what is new in every group listened to (and in the threads it follows), the group read longest ago first, for at most 30 minutes: no model call is started after that (one can take up to 10). A host that ends it at 30 minutes (`timeoutMinutes`) cuts off a call still going: what was read before it is kept, and that part is read again at the next run.
 - Nothing new (only the bot's own replies, stickers and the like): the model is not called.
